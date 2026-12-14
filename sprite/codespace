@@ -346,6 +346,10 @@ git_system_script() {
   echo "git config --system --replace-all credential.https://github.com.helper $(printf %q "$GIT_CRED_HELPER")"
   [ -n "${GIT_NAME:-}" ]  && echo "git config --system user.name $(printf %q "$GIT_NAME")"
   [ -n "${GIT_EMAIL:-}" ] && echo "git config --system user.email $(printf %q "$GIT_EMAIL")"
+  # git 2.x still defaults to master. This used to come from the dotfiles,
+  # which are now GitHub Codespaces only (dotfiles-codespaces' README,
+  # 2026-12-15), so every sibling sets it itself, at the system level.
+  echo 'git config --system init.defaultBranch main'
   # SIGNING_KEY wins. Otherwise SSH_KEY signs too, through the agent: given a
   # *public* key, `ssh-keygen -Y sign` asks the agent for the private half,
   # so one key authenticates and signs, as in the sibling repo.

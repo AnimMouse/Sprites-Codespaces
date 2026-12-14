@@ -60,7 +60,7 @@ These are `KEY=value` lines, the equivalent of Codespaces user secrets:
 install -m 600 /dev/null ~/.config/sprite-codespace/secrets
 cat >> ~/.config/sprite-codespace/secrets <<'EOF'
 NPM_TOKEN=npm_xxxxxxxx
-SSH_ANIMMOZ_KEY=...
+SOME_API_KEY=...
 EOF
 ```
 

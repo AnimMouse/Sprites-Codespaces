@@ -43,6 +43,7 @@ where things stand and what has not been proven yet.
 | Per-repo secrets (`repos/<owner>/<repo>.secrets`) | Local harness: URL forms (https, `git@`, trailing slash, bare `github.com/x/y`) give `owner/repo`; `..` and junk give nothing; case-insensitive match; precedence global < repo < name; a repo's `GITHUB_TOKEN` becomes the token; another repo doesn't see the file. On a sprite: `create` (repo from the URL) and `sync` (repo from the checkout's `origin`) both applied the repo file, and a `<name>.secrets` still overrode it |
 | `DOTFILES_TOKEN` (2026-11-04) | Native: stored in `/opt/codespace/secrets`, absent from `~/.codespace-secrets`. With a stand-in `git`, the clone got `DOTFILES_TOKEN`, and `GH_TOKEN` once it was removed. Devcontainer (`vscode-remote-try-node`): the sprite fetched the dotfiles, the container's `~/dotfiles` came from `/mnt/codespace-dotfiles`, and the container has `GH_TOKEN` but not `DOTFILES_TOKEN`. Untested: a real private dotfiles repo with a real PAT, which needs the user's tokens |
 | Token names (2026-11-14) | Local harness: each row of the precedence table, including an environment `GH_TOKEN` dropped against a secrets-file `GITHUB_TOKEN`, an empty secrets value falling through, and both names from a secrets file both passed. Credential helper: `GH_TOKEN`, else `GITHUB_TOKEN`, else nothing (no prompt). On a sprite with only an environment `GITHUB_TOKEN`: the shell has `GITHUB_TOKEN` and no `GH_TOKEN`, git's helper returns it, and `gh auth status` reports `(GITHUB_TOKEN)` |
+| `init.defaultBranch main` at system level (2026-12-15) | On a sprite: `git config --system` gives `main`, and `git init` with an empty `$HOME` starts on `main`. The sprite image's own `~/.gitconfig` also sets it, which hides the system value from a plain `git config --get` |
 | shellcheck | Clean on both scripts |
 
 ---
@@ -54,9 +55,10 @@ Built from documentation or reasoning only. Treat these as unproven:
 - **A devcontainer-mode codespace opened in a browser.** Only native mode
   (`cs-scratch`) was opened. The devcontainer editor was checked with
   `curl /healthz` on the sprite.
-- **Dotfiles in either mode**, including the user's private
-  `AnimMouse/dotfiles-codespaces` and the `SSH_ANIMMOZ_KEY`-style secrets it
-  expects. This is the most valuable next test.
+- **Dotfiles with a real private repo.** The user's `AnimMouse/dotfiles-codespaces`
+  is GitHub Codespaces only since 2026-12-15 (its README) and must not be set
+  here. Sprites-Codespaces sets identity, signing, git auth and
+  `init.defaultBranch` itself, so no dotfiles are needed for any of that.
 - **A private repo clone and `git push` with a real token.** Every test used
   the Codespace's repo-scoped `gh` token against public repos. The credential
   helper was only checked for being configured.

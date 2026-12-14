@@ -27,10 +27,14 @@
 # as a *Signing key*. Leave both unset to not sign.
 #SIGNING_KEY=$HOME/.ssh/id_ed25519_signing
 
-# Dotfiles, exactly as in Codespaces settings. A private repo is cloned with
-# DOTFILES_TOKEN from your secrets if set (a PAT that can read it, kept out of
-# the codespace's shells), else with the codespace's GitHub token.
-#DOTFILES_REPOSITORY=AnimMouse/dotfiles-codespaces
+# Dotfiles, exactly as in Codespaces settings. Optional: identity, commit
+# signing, git auth and init.defaultBranch are set by sprite-codespace itself,
+# so dotfiles are only for your own shell and tool preferences. A private repo
+# is cloned with DOTFILES_TOKEN from your secrets if set (a PAT that can read
+# it, kept out of the codespace's shells), else with the codespace's GitHub
+# token. (AnimMouse/dotfiles-codespaces is for GitHub Codespaces only, and does
+# nothing here: don't set it.)
+#DOTFILES_REPOSITORY=you/dotfiles
 #DOTFILES_INSTALL_COMMAND=install.sh
 
 #TIMEZONE=Asia/Manila
