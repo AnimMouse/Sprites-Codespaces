@@ -118,7 +118,7 @@ normalize_url() {
   esac
 }
 
-# owner/repo from a git URL, for repos/<owner>/<repo>.secrets: the last two
+# owner/repo from a git URL, for secrets/repos/<owner>/<repo>: the last two
 # path segments, with .git dropped. https://github.com/a/b.git and
 # git@github.com:a/b both give a/b. Empty for anything else, and for names
 # that are not plain path segments, since this becomes a file path.
@@ -129,33 +129,80 @@ repo_key() {
   return 0
 }
 
-# A repo's secrets file in config dir $1. GitHub names are case-insensitive,
-# so the file is matched case-insensitively too: Arkos-Technologies/ipm-simplified
-# finds repos/arkos-technologies/IPM-Simplified.secrets.
-repo_secrets_file() {
-  local d="$1" key="$2"
-  [ -n "$key" ] && [ -d "$d/repos" ] || return 0
-  find "$d/repos" -mindepth 2 -maxdepth 2 -type f -ipath "$d/repos/$key.secrets" 2>/dev/null | head -1
-}
-
-# KEY=value lines, like Codespaces secrets, from the broadest to the most
-# specific; later keys win:
-#   secrets                        every codespace
-#   repos/<owner>/<repo>.secrets   every codespace of that repo (Codespaces'
+# Every secret lives under one folder per config dir, so one permission rule
+# (or one chmod) covers them all: Portable-Codespaces' layout, adopted
+# 2026-12-26.
+#   secrets/all                    every codespace
+#   secrets/owners/<owner>         every codespace of that org or user
+#   secrets/repos/<owner>/<repo>   every codespace of that repo (Codespaces'
 #                                  per-repository secrets), e.g. a
 #                                  fine-grained PAT for just that repo
-#   <name>.secrets                 one codespace (sprite) only
-# Each level is read from the global config dir, then the local one. The
-# GitHub token is then resolved from the merged result (below).
+#   secrets/<name>                 one codespace (sprite) only
+# Owners have a folder of their own because a repo may really be named
+# `all`. For the same reason all, owners and repos are not codespace names.
+RESERVED_NAMES="all owners repos"
+
+# A scope's file in config dir $1, matched case-insensitively as GitHub names
+# are: owners/Arkos-Technologies finds secrets/owners/arkos-technologies.
+secrets_scope_file() {
+  local base="$1/secrets" rel="$2" depth
+  [ -n "$rel" ] && [ -d "$base" ] || return 0
+  depth=$(( $(printf '%s' "$rel" | tr -cd / | wc -c) + 1 ))
+  find "$base" -mindepth "$depth" -maxdepth "$depth" -type f -ipath "$base/$rel" 2>/dev/null | head -1
+}
+
+# Before 2026-12-26 a config dir held a `secrets` file, repos/<o>/<r>.secrets
+# and <name>.secrets. Moved once into secrets/, never over a file already
+# there, printing names only. The old `secrets` file has the folder's name,
+# so it is parked first; a move interrupted there resumes from the parking
+# spot on the next run.
+migrate_secrets() {
+  local d="$1" f dest moved=0 parking="$1/.secrets-file-moving"
+  if [ -f "$d/secrets" ] || [ -f "$parking" ]; then
+    [ ! -f "$d/secrets" ] || mv "$d/secrets" "$parking"
+    mkdir -p "$d/secrets"
+    if [ -e "$d/secrets/all" ]; then
+      note "warning: kept the old secrets file as $parking: secrets/all already exists; merge them by hand"
+    else
+      mv "$parking" "$d/secrets/all"; moved=1
+    fi
+  fi
+  for f in "$d"/repos/*/*.secrets; do
+    [ -f "$f" ] || continue
+    dest="$d/secrets/repos/$(basename "$(dirname "$f")")/$(basename "$f" .secrets)"
+    if [ -e "$dest" ]; then note "warning: kept $f: $dest already exists"; continue; fi
+    mkdir -p "$(dirname "$dest")"; mv "$f" "$dest"; moved=1
+  done
+  rmdir "$d"/repos/* "$d/repos" 2>/dev/null || true
+  for f in "$d"/*.secrets; do
+    [ -f "$f" ] || continue
+    dest="$d/secrets/$(basename "$f" .secrets)"
+    if [ -e "$dest" ]; then note "warning: kept $f: $dest already exists"; continue; fi
+    mkdir -p "$d/secrets"; mv "$f" "$dest"; moved=1
+  done
+  [ "$moved" = 1 ] || return 0
+  # Moving is the moment to tighten what the old files may have left loose.
+  find "$d/secrets" -type d -exec chmod 700 {} +
+  find "$d/secrets" -type f -exec chmod 600 {} +
+  note "moved your secrets files in $d into its secrets/ folder (secrets/all, secrets/repos/<owner>/<repo>, secrets/<name>)"
+}
+
+# KEY=value lines, like Codespaces secrets, from the broadest scope to the
+# most specific; later keys win. Each scope is read from the global config
+# dir, then the local one. The GitHub token is then resolved from the merged
+# result (below).
 stage_secrets() {
-  local name="$1" out="$2" key="${3:-}" f d used=""
-  local -a files=()
-  while IFS= read -r d; do files+=("$d/secrets"); done < <(conf_dirs)
-  while IFS= read -r d; do
-    f=$(repo_secrets_file "$d" "$key")
-    [ -n "$f" ] && files+=("$f")
-  done < <(conf_dirs)
-  while IFS= read -r d; do files+=("$d/$name.secrets"); done < <(conf_dirs)
+  local name="$1" out="$2" key="${3:-}" f d rel used=""
+  local -a files=() rels=(all)
+  if [ -n "$key" ]; then rels+=("owners/${key%%/*}" "repos/$key"); fi
+  rels+=("$name")
+  while IFS= read -r d; do migrate_secrets "$d"; done < <(conf_dirs)
+  for rel in "${rels[@]}"; do
+    while IFS= read -r d; do
+      f=$(secrets_scope_file "$d" "$rel")
+      [ -n "$f" ] && files+=("$f")
+    done < <(conf_dirs)
+  done
   : > "$out"; chmod 600 "$out"
   for f in "${files[@]}"; do
     [ -r "$f" ] || continue
@@ -405,6 +452,9 @@ cmd_create() {
   local sname; sname=$(sprite_name "$name")
   name="${sname#"$PREFIX"}"
   [ -n "$name" ] || die "could not work out a name — pass --name"
+  case " $RESERVED_NAMES " in
+    *" $name "*) die "'$name' is reserved, as secrets/$name holds other secrets; pick another: --name $name-repo" ;;
+  esac
   idle_settings
   resource_settings
 

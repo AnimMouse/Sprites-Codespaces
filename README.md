@@ -24,7 +24,7 @@ the same model, but nothing runs on your PC.
 | No `devcontainer.json` | universal image | `base:ubuntu` image | the sprite itself: node, python, go, rust, java, ruby, bun, deno ... |
 | What persists | `/workspaces` | `/persist` | **the whole sprite** and checkpoints |
 | Idle | stops after 30 min | always on | stays up 30 min (`IDLE_TIMEOUT`) after you close the tab, then suspends; wakes on the next request. `never` for always on |
-| Secrets | Codespaces secrets | `/persist/codespace/secrets` | `~/.config/sprite-codespace/secrets` |
+| Secrets | Codespaces secrets | `/persist/codespace/secrets` | `~/.config/sprite-codespace/secrets/` |
 | Forwarded ports | `*-3000.app.github.dev` | ports on localhost | `<url>/proxy/3000/` or `fly sprite proxy 3000` |
 
 ## Setup
@@ -45,8 +45,8 @@ cp ~/Sprites-Codespaces/config.example ~/.config/sprite-codespace/config   # the
 ```
 
 Configuration can also go in a `.sprite-codespace/` directory in whatever
-directory you run `sprite-codespace` from. It holds the same `config`,
-`secrets` and `<name>.secrets` files, which are read after the ones in
+directory you run `sprite-codespace` from. It holds the same `config` file
+and `secrets/` folder, which are read after the ones in
 `~/.config/sprite-codespace/`, so they win. This repo's `.gitignore` already
 covers the directory, so in a clone of it you can keep everything there:
 
@@ -57,41 +57,51 @@ mkdir -p .sprite-codespace && cp config.example .sprite-codespace/config
 
 ### Secrets
 
-These are `KEY=value` lines, the equivalent of Codespaces user secrets:
+These are `KEY=value` lines, the equivalent of Codespaces secrets, and they
+all live in one `secrets/` folder:
 
 ```bash
-install -m 600 /dev/null ~/.config/sprite-codespace/secrets
-cat >> ~/.config/sprite-codespace/secrets <<'EOF'
+( umask 077; mkdir -p ~/.config/sprite-codespace/secrets
+  cat >> ~/.config/sprite-codespace/secrets/all <<'EOF'
 NPM_TOKEN=npm_xxxxxxxx
 SOME_API_KEY=...
 EOF
+)
 ```
 
-Secrets come in three scopes. A narrower scope overrides a broader one key by
-key:
+Secrets come in four scopes, merged broadest first. A narrower scope
+overrides a broader one key by key:
 
-| File | Applies to |
+| File in `secrets/` | Applies to |
 |---|---|
-| `secrets` | every codespace |
-| `repos/<owner>/<repo>.secrets` | every codespace of that repo, like Codespaces' per-repository secrets |
-| `<name>.secrets` | one codespace (one sprite) |
+| `all` | every codespace |
+| `owners/<owner>` | every codespace of that org or user, like Codespaces' organization secrets |
+| `repos/<owner>/<repo>` | every codespace of that repo, like Codespaces' per-repository secrets |
+| `<name>` | one codespace (one sprite) |
 
-The per-repo scope is the one for parallel codespaces of the same repo, such
-as `sprites-codespaces-1` and `sprites-codespaces-2` for side-by-side Claude Code
-sessions. One file covers all of them, so a fine-grained PAT limited to that
-repo can live there:
+The per-owner scope suits a PAT for everything in one org. The per-repo scope
+is the one for parallel codespaces of the same repo, such as
+`sprites-codespaces-1` and `sprites-codespaces-2` for side-by-side Claude
+Code sessions: one file covers all of them, so a fine-grained PAT limited to
+that repo can live there:
 
 ```bash
-mkdir -p ~/.config/sprite-codespace/repos/AnimMouse
-install -m 600 /dev/null ~/.config/sprite-codespace/repos/AnimMouse/sprites-codespaces.secrets
-echo 'GITHUB_TOKEN=github_pat_...' >> ~/.config/sprite-codespace/repos/AnimMouse/sprites-codespaces.secrets
+( umask 077; mkdir -p ~/.config/sprite-codespace/secrets/repos/AnimMouse
+  echo 'GITHUB_TOKEN=github_pat_...' >> ~/.config/sprite-codespace/secrets/repos/AnimMouse/sprites-codespaces )
 ```
 
-The repo is the last two path segments of its git URL, matched without regard
-to case. `create` takes it from the URL you give, and `sync` reads it from
-the codespace's own `origin`, so existing codespaces pick it up too. Each
-scope can live in `~/.config/sprite-codespace/` or `./.sprite-codespace/`, or
+The repo is the last two path segments of its git URL, and its first segment
+is the owner. Both are matched without regard to case. `create` takes them
+from the URL you give, and `sync` reads them from the codespace's own
+`origin`, so existing codespaces pick up new scopes too. Each scope can live
+in `~/.config/sprite-codespace/secrets/` or `./.sprite-codespace/secrets/`, or
 both. `create` and `sync` list the files they used, never their values.
+`all`, `owners` and `repos` can't be codespace names.
+
+Being one folder, it takes one rule to keep tools away from every secret,
+such as a `Read` deny rule for Claude Code. Files from the older layout (a
+`secrets` file, `repos/<owner>/<repo>.secrets`, `<name>.secrets`) are moved
+in on the next `create` or `sync`, never over a file already there.
 
 Secrets reach `postCreateCommand`, the dotfiles install script, and every
 terminal. After editing, run `sprite-codespace sync <name>` to push the
@@ -99,7 +109,7 @@ change.
 
 **`DOTFILES_TOKEN`** is the exception. With a repo-scoped PAT as the
 codespace's token, a private dotfiles repo can't be cloned, because that PAT
-can't read it. Put a token that can read your dotfiles repo in `secrets` as
+can't read it. Put a token that can read your dotfiles repo in `secrets/all` as
 `DOTFILES_TOKEN=...`:
 
 - It's used only to clone and update the dotfiles, on the sprite.

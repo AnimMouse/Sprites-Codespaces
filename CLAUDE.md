@@ -181,9 +181,10 @@ journalctl -u docker              dockerd's log
 /etc/systemd/system/docker.socket.d/codespace.conf   SocketGroup=sprite (see §7)
 ```
 
-Locally, the config is `~/.config/sprite-codespace/{config,secrets,repos/<owner>/<repo>.secrets,<name>.secrets}`,
-plus the same files in `./.sprite-codespace/` (relative to the working
-directory), which are read second and so win. It is a directory with a
+Locally, the config is `~/.config/sprite-codespace/config` plus a
+`secrets/` folder holding every secret (`all`, `owners/<owner>`,
+`repos/<owner>/<repo>`, `<name>`), and the same in `./.sprite-codespace/`
+(relative to the working directory), which is read second and so wins. It is a directory with a
 distinctive name, not a bare `./config`, because the CLI *sources* it, and
 `~/.ssh/config` exists.
 
@@ -191,12 +192,21 @@ distinctive name, not a bare `./config`, because the CLI *sources* it, and
 
 ## 6. Secrets flow
 
-1. The local CLI merges three scopes, broadest first, each global then local
-   (later keys win): `secrets`, then `repos/<owner>/<repo>.secrets` (added
-   2026-11-04 so parallel codespaces of one repo share a repo-scoped PAT),
-   then `<name>.secrets`. The repo key is the URL's last two path segments,
-   `.git` dropped, `..` and odd characters refused, and it is matched
-   case-insensitively with `find -ipath`. `create` takes it from its
+1. The local CLI merges four scopes, broadest first, each global then local
+   (later keys win), all files in one `secrets/` folder per config dir
+   (Portable-Codespaces' layout, adopted at the user's request 2026-12-26,
+   so one permission rule covers every secret): `secrets/all`, then
+   `secrets/owners/<owner>` (every repo of that org or user; its own folder
+   because a repo may be named `all`), then `secrets/repos/<owner>/<repo>`
+   (added 2026-11-04 so parallel codespaces of one repo share a repo-scoped
+   PAT), then `secrets/<name>`. `all`, `owners` and `repos` are refused as
+   codespace names. The repo key is the URL's last two path segments, `.git`
+   dropped, `..` and odd characters refused; the owner is its first segment.
+   Both are matched case-insensitively with `find -ipath`. The older layout
+   (a `secrets` *file*, `repos/<o>/<r>.secrets`, `<name>.secrets`) is moved
+   in by `migrate_secrets` on `create`/`sync`, never over an existing file;
+   the old `secrets` file is parked as `.secrets-file-moving` first, since
+   it has the folder's name, so an interrupted move resumes. `create` takes it from its
    argument. `sync` reads `git remote get-url origin` from the workspace in
    the same `fly sprite exec` that makes the inbox, so codespaces made before
    this need no new state. It prints the files used, never values. It

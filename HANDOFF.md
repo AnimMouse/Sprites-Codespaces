@@ -99,6 +99,7 @@ get access, what is open, and what has not been proven yet.
 | Mode switches | native → devcontainer → native → devcontainer, each ending with the right listener on `:8080` after the `register_editor_service` fix |
 | Cold start, devcontainer | `fly sprite stop --cold`, then an exec: docker up via systemd, editor (socat to the container) answering about 10 s after boot |
 | Memory | 8 GiB shows about 0.7 GiB available until used, but a 4 GiB allocation succeeded (balloon) |
+| Secrets in one folder (2026-12-26) | Local harness with a stub `fly`: the old layout in both config dirs moved into `secrets/` (dirs 700, files 600); merge order global/local within all < owners < repos < name; owner and repo matched case-insensitively; another owner's file not applied; a parked old file with an existing `secrets/all` kept with a warning; an interrupted move resumed; `all`/`owners`/`repos` refused as names. Not yet run against the user's real files |
 | shellcheck | Clean on both scripts |
 
 ---
