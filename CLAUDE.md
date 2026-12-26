@@ -17,8 +17,9 @@ Repos with a `devcontainer.json` are built with the real devcontainer CLI,
 which keeps `devcontainer.json` files portable to real Codespaces and to the
 NixOS VM.
 
-**Success criterion:** one command from a machine with `sprite login` done
-gives a working codespace, with no manual steps on the sprite.
+**Success criterion:** one command from a machine with `fly auth login` done
+(or `SPRITE_TOKEN` set) gives a working codespace, with no manual steps on the
+sprite.
 
 ---
 
@@ -28,10 +29,11 @@ gives a working codespace, with no manual steps on the sprite.
 |---|---|
 | The user's PC is Windows with **WSL2 and Hyper-V deliberately disabled** (see the sibling repo's §2) | Never tell the user to use WSL. The local CLI runs from Git Bash on Windows, from the NixOS VM, or from a GitHub Codespace |
 | The browser is Firefox, and the user dislikes Electron | The editor is code-server in the browser. Never propose VS Code Desktop or Remote-SSH as the primary interface |
-| A sprite is Ubuntu 26.04, user `sprite` (uid 1001), passwordless sudo, 8 CPU / 15 GB / 99 GB as observed | Plenty of room for docker and devcontainers |
-| **No systemd on a sprite** | Long-running processes are sprite services (`sprite-env services`), which restart at boot and on crash |
-| The sprite image ships node, python, go, rust, java, ruby, bun and deno as shims in `/.sprite/bin` | Native mode needs no toolchain installs |
-| The sprite URL defaults to `sprite` auth: a Fly.io login, org members only | That login is the editor's only lock, and code-server runs with `--auth none` |
+| **Sprites 2 only** (since 2026-12-26). A new sprite is `backend: sprites_2`: Ubuntu 26.04, user `sprite` (uid 1001), passwordless sudo, 8 CPU / 8 GiB / 100 GiB by default, root ext4 on `/dev/nbd0` (network block device), a 512M swap partition | `MAX_CPUS` (1-16) and `MAX_RAM_GB` (≤ 32) set the size. Memory is ballooned: `free` shows almost none available until it is used |
+| **Sprites 2 boots systemd** (`init: auto` with the default image) | dockerd is the package's `docker.service`. Our own long-running processes stay sprite services (`sprite-env services`), which the URL proxy and the platform manage |
+| The image (`ghcr.io/superfly/s2-default`) has node, python, go, ruby via mise, cargo, java, bun, deno, gh, git and jq. **Not** docker, socat or code-server | Native mode needs no toolchain installs; the agent apt-installs socat and docker |
+| The sprite URL defaults to `sprite` auth with `private_access: admins`: a Fly.io login, org admins only (the user chose to keep it, 2026-12-26) | That login is the editor's only lock, and code-server runs with `--auth none` |
+| **The local half uses flyctl's `fly sprite`**; the standalone `sprite` CLI was dropped 2026-12-26. A Sprites token from the dashboard goes in `SPRITE_TOKEN`; in `FLY_API_TOKEN` flyctl refuses it (401) | `sp()` wraps every call. `-o` is passed only without `SPRITE_TOKEN` (the token decides the org, and flyctl warns otherwise). `--json` goes after the subcommand |
 | The user's `AnimMouse/dotfiles-codespaces` is **GitHub Codespaces only** (its README, 2026-12-15); its `install.sh` does nothing elsewhere | Never set it as `DOTFILES_REPOSITORY`. The agent sets identity, signing, the credential helper and `init.defaultBranch main` at system level itself, so no dotfiles are needed for any of that |
 
 ---
@@ -49,21 +51,24 @@ filters on.
 
 ### Two halves
 - **`sprite-codespace`** runs on the user's machine. It drives everything
-  through the `sprite` CLI and never reaches the sprite any other way.
+  through `fly sprite` and never reaches the sprite any other way. It also
+  owns the sprite's own settings (idle policy, CPUs, memory), through `fly
+  sprite create` and `config update`, since those belong to the sprite and
+  not to anything running on it.
 - **`sprite/codespace`** is the agent. It is uploaded on every
   `create`/`sync`, installed to `/usr/local/bin/codespace`, and also serves as
   the `editor` service's entrypoint.
 
 Keep the local half thin. Logic that touches the sprite belongs in the agent,
-where it can be tested by `sprite exec` and runs at boot.
+where it can be tested by `fly sprite exec` and runs at boot.
 
 ### Two modes, chosen like Codespaces chooses
 - **auto** (default): devcontainer if the repo has
   `.devcontainer/devcontainer.json` or `.devcontainer.json`, native otherwise.
 - **native**: code-server runs directly on the sprite. The sprite image plays
   the role of the Codespaces universal image.
-- **devcontainer**: dockerd runs as a sprite service and the devcontainer CLI
-  builds the container. code-server runs **inside** the container, and the
+- **devcontainer**: dockerd runs as systemd's `docker.service` and the
+  devcontainer CLI builds the container. code-server runs **inside** the container, and the
   `editor` service runs `devcontainer up`, then code-server, then `socat :8080`
   to the container IP.
 
@@ -75,7 +80,8 @@ container and exits if the container stops, so the sprite restarts it.
 
 ### Auth is the sprite URL's, never code-server's
 `--auth none` plus sprite-auth URL means no password to generate, store or
-show. The local CLI **refuses** to work on a sprite whose URL auth is
+show. Who gets past the login is the URL's `private_access` (admins by
+default). The local CLI **refuses** to work on a sprite whose URL auth is
 `public`. Keep that check.
 
 ### Credentials: a GitHub token for HTTPS, optional `SSH_KEY` through an agent on the sprite
@@ -84,10 +90,10 @@ order), set with `git config --system`, works in any image with or without
 `gh`. HTTPS remotes always use it.
 
 `SSH_KEY` (added 2026-10-25, at the user's request) brings back the sibling
-repo's `ssh-auth`. `sprite exec` cannot forward the PC's agent, so each sprite
+repo's `ssh-auth`. `fly sprite exec` cannot forward the PC's agent, so each sprite
 runs an `ssh-agent` service, and `sprite-codespace ssh-auth` loads the key
 into it:
-- The private key goes over `sprite exec --file` into a `mktemp -d` under
+- The private key goes over `fly sprite exec --file` into a `mktemp -d` under
   `/dev/shm`, which is tmpfs, so it never reaches disk or a checkpoint.
 - `ssh-add` prompts on a `--tty` session.
 - The directory is removed by the agent's trap, by the local side, and by a
@@ -100,8 +106,18 @@ sibling repo. Do not rewrite HTTPS remotes to SSH: the GitHub token already cove
 them, and the agent is empty after a reboot until `ssh-auth` runs again.
 
 ### Persistence: the whole sprite, plus checkpoints
-There is no `/persist` split. The sprite overlay persists everything, and
+There is no `/persist` split. The sprite's disk persists everything, and
 `create` takes a checkpoint of the fresh codespace.
+
+### Idle is the platform's (Sprites 2, 2026-12-26)
+`IDLE_TIMEOUT` (default 30m, 10s to 24h) is the sprite's `idle_timeout_ms`,
+set by the local half on `create` and `sync`; `never` is `auto_idle: false`
+(always on), and `0` is refused so nobody gets always-on billing by mistake
+(the user's choice). An idle sprite *suspends*, keeping memory and processes.
+An open editor tab is a connection, which counts as activity, so the timer
+starts when the last tab closes, as Codespaces' does. `sleep` is `fly sprite
+suspend`. The Sprites 1 `keepalive` service and its Tasks API hold are gone:
+that API is 404 on Sprites 2.
 
 ---
 
@@ -111,8 +127,9 @@ There is no `/persist` split. The sprite overlay persists everything, and
   sprite URL's auth is the design.
 - Do not run several codespaces in one sprite (§3).
 - Do not use Coder, Kubernetes, envbuilder or Podman (same as the sibling repo).
-- Do not make the local half depend on anything beyond `sprite`, `bash`, `jq`,
-  and optionally `gh` and `git`.
+- Do not make the local half depend on anything beyond `fly` (flyctl ≥ 0.5.20),
+  `bash`, `jq`, and optionally `gh` and `git`. Not `curl`: `fly sprite api`
+  needs it, so prefer `fly sprite config --json` and friends.
 - Do not write into the user's checkout. A generated `devcontainer.json` goes
   to `/opt/codespace/devcontainer.json` and is passed with `--override-config`.
 
@@ -122,7 +139,7 @@ There is no `/persist` split. The sprite overlay persists everything, and
 
 ```
 sprite-codespace      # local CLI: create/new/list/open/shell/sync/rebuild/logs/status/sleep/checkpoint/ssh-auth/rm
-sprite/codespace      # in-sprite agent: setup/editor/refresh/rebuild/shell/logs/status/sleep/ssh-auth/ssh-agent/keepalive
+sprite/codespace      # in-sprite agent: setup/editor/refresh/rebuild/shell/logs/status/sleep/ssh-auth/ssh-agent
 config.example        # ~/.config/sprite-codespace/config template
 README.md             # user-facing docs
 CLAUDE.md             # this file: design authority
@@ -134,8 +151,7 @@ On the sprite:
 
 ```
 /usr/local/bin/codespace          the agent
-/opt/codespace/state/             name, mode, workspace, remote_user, remote_workspace,
-                                  idle_since (set by `sleep`: heartbeats up to it are ignored)
+/opt/codespace/state/             name, mode, workspace, remote_user, remote_workspace
 /opt/codespace/config             non-secret settings, printf %q-quoted (sourced)
 /opt/codespace/secrets            KEY=value, 0600 (parsed with jq, never sourced)
 /opt/codespace/git/               0700; mounted at /mnt/codespace-git in containers:
@@ -151,12 +167,12 @@ On the sprite:
                                   CLI clones as --dotfiles-repository (native uses ~/dotfiles)
 /opt/codespace/cache/             code-server tarball cache; mounted at /var/cache/codespace
 /opt/codespace/devcontainer-cli/  devcontainer CLI, own npm prefix
-/tmp/swapfile                     extra swap when SWAP_SIZE is set (local ext4 /dev/vdb, ≤ 8G, see §7)
 /workspaces/<name>                the checkout
 ~/.codespace-secrets              export lines, 0600, sourced by /etc/profile.d/codespace.sh
 ~/.codespace-inbox/               0700 upload drop; emptied by import_inbox
-/.sprite/logs/services/*.log      service logs (editor, docker, ssh-agent, keepalive)
-task codespace-idle               the keepalive's hold (Tasks API), while the editor is in use
+sprite-env services logs <svc>    service logs (editor, ssh-agent), JSON events; no files on Sprites 2
+journalctl -u docker              dockerd's log
+/etc/systemd/system/docker.socket.d/codespace.conf   SocketGroup=sprite (see §7)
 ```
 
 Locally, the config is `~/.config/sprite-codespace/{config,secrets,repos/<owner>/<repo>.secrets,<name>.secrets}`,
@@ -176,7 +192,7 @@ distinctive name, not a bare `./config`, because the CLI *sources* it, and
    `.git` dropped, `..` and odd characters refused, and it is matched
    case-insensitively with `find -ipath`. `create` takes it from its
    argument. `sync` reads `git remote get-url origin` from the workspace in
-   the same `sprite exec` that makes the inbox, so codespaces made before
+   the same `fly sprite exec` that makes the inbox, so codespaces made before
    this need no new state. It prints the files used, never values. It
    then places the GitHub token(s) **under the name they were given** (the
    user's table, 2026-11-14, replacing the earlier "one token under both
@@ -206,7 +222,7 @@ distinctive name, not a bare `./config`, because the CLI *sources* it, and
    set through `--remote-env` for container users other than uid 1001. A
    git URL-scoped credential helper was tried first and rejected: it matches
    the exact URL only, so `repo` and `repo.git` differ.
-2. It uploads the result with `sprite exec --file` into
+2. It uploads the result with `fly sprite exec --file` into
    `~/.codespace-inbox` (0700). Values never appear in a command line.
 3. `import_inbox` moves it to `/opt/codespace/secrets` (0600).
 4. Native mode: the secrets are written as `~/.codespace-secrets` and sourced
@@ -224,27 +240,28 @@ distinctive name, not a bare `./config`, because the CLI *sources* it, and
 
 | Gotcha | Handling |
 |---|---|
-| **A running service does not keep a sprite awake.** The bundled docs and CLI help say services keep it alive. The online docs (docs.sprites.dev, "Lifecycle" and "Keeping a Sprite Running") are right: activity means a command, a session producing output, a connection to the URL, or a service *handling traffic*. Idle for about 30 s → `warm` (suspended, not billed), later `cold` | Holding a sprite up takes the **Tasks API** (`/.sprite/api.sock`, `PUT /v1/tasks/<name>` with `expire` ≤ 1h). `IDLE_TIMEOUT` (default 30m, max 240m, 0 off): the `keepalive` service renews task `codespace-idle` (5 min TTL) every 60 s while code-server's `/healthz` `lastHeartbeat` is within the timeout, then deletes it |
-| **The status from `sprite list` is not a reliable pause signal.** It reported `cold` one second after the keepalive renewed its task, with uptime unchanged | Measure pauses from inside instead: a throwaway service writing `date` every 10 s, then look for gaps. That showed a sprite held for the whole timeout, then paused **within 10 s of the task's delete** |
-| **`sprite-codespace sleep`** (manual idle) | Writes `state/idle_since` and **restarts** the keepalive service, rather than just deleting the task. The restart's TERM trap releases the task, and the new loop reads the mark before it can renew, so no renewal can land after the release. Heartbeats at or before the mark are ignored, so the next real editor use re-arms it with nothing to undo. An open tab is detected as an established connection on `:8080` (our own probes don't outlive their call), and only warned about, because the tab would re-arm it within a minute. Measured: the sprite paused 53–63 s after the command's session ended, not 30 s |
-| **Service log timestamps are when the log was collected**, which for a line written just before a pause is after the next wake (a 00:12:39 release was stamped 00:16:26) | Don't read pause timing from `/.sprite/logs`. Use the clock-service method |
-| **code-server's heartbeat:** it beats on every real request, and every 60 s while any connection stays open (an open tab's websocket). Polling `/healthz` does **not** beat (`lastHeartbeat` stayed 0 for minutes) | `/healthz` is the activity signal, safe to poll. It resets to 0 when code-server restarts, so the loop tracks the newest value ever seen |
+| **Idle on Sprites 2** is a per-sprite setting: `auto_idle` (`suspend` by default, `warm`, or `false` = always on) after `idle_timeout_ms` (10 s to 24 h, default 30 s) with no exec, shell, connection or keep-awake lease. Measured 2026-12-26 on `cs-probe-v2`: with 2m it suspended at 2:00 after the last exec, woke in about 2 s with processes intact; with `--no-auto-idle` it stayed up past the timeout. The Tasks API (`/.sprite/api.sock`, `/v1/tasks`) is **404**, and the socket has no keep-awake route | `IDLE_TIMEOUT` → `fly sprite create --idle-timeout` / `config update --auto-idle --idle-timeout`, `never` → `--no-auto-idle`. `status` reads `fly sprite config --json` (`.resources.auto_idle`, `.idle_timeout_ms`; absent means the 30 s default) |
+| **Pause timing is best measured from inside.** On Sprites 1 the status from `list` reported `cold` while the sprite was held. On Sprites 2 it showed `suspended` within 15 s of the timeout, but this was checked once | For anything precise, a throwaway service writing `date` every 10 s, then look for gaps |
+| **`sprite-codespace sleep`** is `fly sprite suspend` | The agent first warns about an established connection on `:8080` (an open tab would reconnect and wake it). Our own probes don't outlive their call |
 | **`npm i -g` lands in the active nvm version's directory**, which drops off PATH after `nvm use` | Install the devcontainer CLI with `--prefix /opt/codespace/devcontainer-cli` and symlink it into `/usr/local/bin` |
-| **Exec sessions and services do not pick up supplementary groups** added after boot, so `usermod -aG docker sprite` does nothing and `sg` does not exist | Run `dockerd --group sprite`, so the socket is group-owned by sprite's primary group |
-| **`sprite exec --file` uploads land 0644** and create parent directories | Create a 0700 inbox in a separate `exec` first, then upload into it |
+| **`apt install docker.io` starts systemd's `docker.service`** on Sprites 2, so a second dockerd (the Sprites 1 sprite service) fails on `/var/run/docker.pid`. New exec sessions and services do get a group added with `usermod` (Sprites 1's did not), but the session that ran `usermod` does not | `install_docker` uses `docker.service` and a drop-in, `docker.socket.d/codespace.conf` with `SocketGroup=sprite`, so no supplementary group is needed. It deletes any leftover `docker` sprite service. The editor no longer `--needs docker`; `container_editor` waits for `docker info` |
+| **`fly sprite exec --file` uploads land owned by root** on Sprites 2, with the local file's mode (so a 0600 secrets file is unreadable to `sprite`), and create parent directories. The `Uploaded … -> …` lines go to stderr | Still a 0700 inbox made in a separate `exec` first. `import_inbox` chowns its entries, `ssh-auth` chowns the key (`own_uploads`, `chown -h`), and the installer uses `sudo rm` |
 | **The devcontainer CLI cannot publish ports** (same as the sibling repo) | `socat` on the sprite to the container IP, which is re-read on every editor start |
 | **socat outlives a stopped container** and forwards into nothing | The editor service polls `docker inspect .State.Running` and exits when it is false. The sprite restarts the service, and `container_up` brings everything back (measured: 6 s) |
-| **Only one service may have `http_port`** | One `editor` service. `register_editor_service` deletes and recreates it |
-| **`sprite info` has no `--json`** | Use `sprite --json list` and select by name (`sprite_json`) |
+| **Every Sprites 2 sprite has a built-in `http` service** (endpoint 8080, no process). Ours, `editor`, declares 8080 too, and the URL reaches it | One `editor` service. `register_editor_service` deletes and recreates it |
+| **Lookups go through `fly sprite list --json`** (`.sprites[].name/status/url/url_settings.auth`), which matches the old shape. `fly sprite info --json` and `config --json` also exist now | `sprite_list` / `sprite_json`. A failed list suggests `SPRITE_TOKEN` when `FLY_API_TOKEN` is set |
 | **Inside a GitHub Codespace, both `$GITHUB_TOKEN` and `gh auth token`** are that codespace's token, scoped to one repo | Warn when `CODESPACES=true` and the token came from the environment or `gh`. A token in a secrets file outranks both |
-| **Reading the Sprites API token is blocked** for Claude by the auto-mode classifier, so the URL proxy cannot be curl-tested from here | Test the editor inside the sprite (`curl localhost:8080/healthz`) and ask the user to open the URL |
-| **`sprite exec` prints `bind: warning: line editing not enabled`** from the sprite's `.bashrc` | Harmless. Filter it when reading output |
+| **Reading the Sprites API token is blocked** for Claude by the auto-mode classifier (Sprites 1, 2026-10), so the URL proxy was not curl-tested from here. Passing `$SPRITE_TOKEN` through to flyctl, without printing it, works | Test the editor inside the sprite (`curl localhost:8080/healthz`) and ask the user to open the URL |
+| **`fly sprite exec` prints `bind: warning: line editing not enabled`** from the sprite's `.bashrc` | Harmless. Filter it when reading output |
 | **The code-server installer draws a progress bar on stderr** | Send install output to `/opt/codespace/logs/code-server-install.log` |
-| **The sprite root is overlayfs, and swapon refuses files on it.** Two ext4 mounts exist in both modes: `/var/lib/docker` on `/dev/nbd0`, a **network** block device, and `/tmp` on `/dev/vdb` (`local-storage`, about 20G, shared with `/.sprite/logs`). Swap on `/var/lib/docker` made the user's sprite unstable (2026-10-28). Nothing re-runs swapon at boot | `SWAP_SIZE` puts the file at `/tmp/swapfile` (moved there at the user's request), capped at 8G. `ensure_swap` runs on `setup`, `refresh` and every editor start, and recreates the file if local storage was lost. It creates the new file **before** swapping off and deleting the old `/var/lib/docker/swapfile`, so pages leaving it have somewhere to go besides RAM. It refuses a symlink at the path (`/tmp` is world-writable and `fs.protected_symlinks` is 0), and a changed size recreates the file. `0` removes it; failures only warn |
-| **A full `/dev/vdb` stops the sprite.** A test filled `/tmp` (an 8G swap file plus a 12G file); the next `sprite exec` got `Storage not ready` (HTTP 503), then timed out, and the sprite never recovered | `ensure_swap` skips the swap, with a warning, unless the file fits with `SWAP_HEADROOM` (2G) still free. When testing, never fill `/tmp` |
-| **A sprite keeps a TTY exec session alive after its client goes away.** A killed `ssh-auth` left `ssh-add` waiting at its prompt indefinitely, holding the uploaded key, and live sessions can keep a sprite awake | `ssh-add` runs under `timeout --foreground 120`, so the session ends and the trap removes the key directory. Plain `timeout` puts `ssh-add` in a background process group, where reading the terminal stops it with SIGTTIN. Inspect with `sprite sessions -s <sprite> list` and `kill <id>` |
+| **No swap files** (2026-12-26). Sprites 1 had a local ext4 `/tmp` (`/dev/vdb`) for them; Sprites 2 has only the root on `/dev/nbd0`, a network block device, where swap made a sprite unstable (2026-10-28) | `SWAP_SIZE` was removed in favour of `MAX_RAM_GB`. Sprites 2 has a 512M swap partition of its own |
+| **A full local disk stopped a Sprites 1 sprite for good** (`Storage not ready`, 503) | When testing, never fill a sprite's disk |
+| **A deleted `editor` service's code-server once kept running** (Sprites 2, 2026-12-26: switching a codespace from native to devcontainer). It held `:8080`, the new socat could not bind, and `wait_for_editor` took the old editor's `/healthz` for success. A plain delete, a delete after suspend, and delete-then-recreate did not reproduce it | `register_editor_service` waits up to 20 s for `:8080` to be free after the delete, then kills whatever still listens on it, with a warning. A native → devcontainer → native round trip after the fix ended with the right listener each time |
+| **Over 16 GiB a sprite cannot suspend** (API docs); idling warm-stops it, which ends its processes. Some network policies prevent suspend too | `MAX_RAM_GB` over 16 prints a note |
+| **Real cold start, devcontainer mode** (2026-12-26, `fly sprite stop --cold`, then an exec) | systemd started docker, the `editor` service re-ran `devcontainer up`, and `/healthz` answered about 10 s after boot |
+| **A sprite keeps a TTY exec session alive after its client goes away.** A killed `ssh-auth` left `ssh-add` waiting at its prompt indefinitely, holding the uploaded key, and live sessions can keep a sprite awake | `ssh-add` runs under `timeout --foreground 120`, so the session ends and the trap removes the key directory. Plain `timeout` puts `ssh-add` in a background process group, where reading the terminal stops it with SIGTTIN. Inspect with `fly sprite sessions -s <sprite> list` and `kill <id>` |
 | **`readpassphrase` flushes pending input** (`TCSAFLUSH`), so a passphrase piped in before the prompt appears is discarded | Only matters for testing. Drive it with `script -qec` and a delay of 15 s or more before writing the passphrase. Real typing is unaffected |
-| **`sprite exec -- swapon ...`** (no shell) reports `executable file /usr/bin/swapon not found`: a bare exec does not search `/usr/sbin` | Wrap one-off commands in `bash -c` |
+| **A bare `exec` (no shell) does not search `/usr/sbin`** (`sprite exec -- swapon` reported `executable file /usr/bin/swapon not found` on Sprites 1) | Wrap one-off commands in `bash -c` |
 | **The devcontainer CLI gives the container user the sprite user's uid** (`node` became 1001), through `updateRemoteUserUID` | This is what lets the container reach the 0700 `/opt/codespace/git` and `/opt/codespace/ssh-agent` mounts. Observed with `javascript-node`. An image that sets `updateRemoteUserUID: false` would lose both |
 | **The old dotfiles left `gpgsign = false` behind.** Their `bin/git-signing-setup` wrote `commit.gpgsign = false` to `~/.config/git/local` when it found no key, and user level beats system level. Found 2026-12-15 on `cs-ipm-simplified-1`, which was committing unsigned. Native codespaces from that time also have `~/.gitconfig` and `~/.bash_profile` symlinked into an old `~/dotfiles`, whose `bash_profile` reruns that script on every login | Nothing automatic; it's a one-off. Per codespace: remove `~/.config/git/local`, the two symlinks and `~/dotfiles`, and drop `DOTFILES_REPOSITORY` from the config, then `sync`. Devcontainer codespaces: rebuild |
 | **The sprite image ships `~/.gitconfig` with `user.name = Sprite`, `user.email = noreply@sprites.dev`.** Global beats system, so commits were authored by "Sprite" despite the right identity in `/etc/gitconfig` | `native_configure` unsets those two values **only when they are exactly the image defaults**, so an identity your dotfiles write to `~/.gitconfig` still wins |

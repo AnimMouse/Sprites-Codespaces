@@ -1,8 +1,8 @@
 # HANDOFF
 
-Sprites-Codespaces was built and tested from a **GitHub Codespace**, in one
-long session (2026-10-22 to 2026-12-26), against org `isak-fire-protection` on
-api.sprites.dev. Read `CLAUDE.md` first: it holds the design, the locked
+Sprites-Codespaces was built and tested from a **GitHub Codespace**
+(2026-10-22 to 2026-12-26), against org `isak-fire-protection` on
+api.sprites.dev. On 2026-12-26 it moved to Sprites 2 and flyctl. Read `CLAUDE.md` first: it holds the design, the locked
 decisions and the gotcha list. This file covers where things stand, how to
 get access, what is open, and what has not been proven yet.
 
@@ -10,25 +10,17 @@ get access, what is open, and what has not been proven yet.
 
 ## Start here
 
-1. **Get access to the sprites.** As of 2026-12-26, this Codespace has
-   neither working route:
-   - The standalone `sprite` CLI is **not installed** here any more.
-   - `fly` (flyctl v0.5.42) is installed, and `fly sprite` is the same CLI
-     (see the open thread below). But `FLY_API_TOKEN` is set to a token that
-     sprites refuse: `fly sprite list` returns `401 Unauthorized`, and with
-     `-o isak-fire-protection` it says *"the token in FLY_API_TOKEN can't be
-     used by sprites commands. Set FLY_API_TOKEN to a macaroon token from
-     'fly tokens create', or unset it to use your 'fly auth login' login."*
-
-   Ask the user for one of: a Sprites token as `SPRITE_TOKEN` (recommended:
-   `fly tokens create sprites --org isak-fire-protection --name-prefix cs-`,
-   which works with both CLIs), a macaroon in `FLY_API_TOKEN`, or
-   `! fly auth login` with `FLY_API_TOKEN` unset. Claude cannot read the
-   stored token files itself (the auto-mode classifier blocks it, see
-   `CLAUDE.md` §7).
+1. **Access.** The local half is flyctl only (`fly sprite`, v0.5.42 here).
+   This Codespace has `SPRITE_TOKEN` set to an org token for
+   `isak-fire-protection` (a macaroon with no expiry or name limit). flyctl
+   reads it as is; don't print it. A Sprites token in `FLY_API_TOKEN` is
+   refused with a 401, which `sprite_list` points out.
 2. **Don't read the user's config.** `.claude/settings.json` denies `Read` on
    `./.sprite-codespace/**` and `~/.config/sprite-codespace/**`, which hold
-   secrets. Ask the user about its contents instead.
+   secrets. Ask the user about its contents instead. To test without that
+   layer, run from a scratch directory with `SPRITE_CODESPACE_CONFIG` pointing
+   at a test config dir: the `./.sprite-codespace/` layer is relative to the
+   working directory.
 3. **Test on throwaway sprites** named `cs-*`, run `sync` as its own step
    before testing (see `CLAUDE.md` §8), and destroy them when done, **only
    after the user agrees**. Never `sync` the user's own codespaces without
@@ -41,37 +33,30 @@ get access, what is open, and what has not been proven yet.
 
 | | |
 |---|---|
-| HEAD | `3a047fa` on `main`, pushed. Main history rewritten once on the user's side (per-repo secrets is `2b563a7`, not the `6e5b5d5` first pushed) |
-| User's sprites, last seen 2026-12-15 | `cs-ipm-simplified-1` and `cs-tend-1`, both native mode, both synced to `3a047fa`'s agent. The old dotfiles leftovers were removed from both (see `CLAUDE.md` §7). `cs-ipm-simplified-1`'s SSH key was **locked** at that point: commits there fail to sign until `ssh-auth ipm-simplified-1`. Not re-checked since: no access (above) |
-| User's local config | `DOTFILES_REPOSITORY` removed. On 2026-12-15 `sync` warned that `.sprite-codespace/secrets` and `repos/Arkos-Technologies/tend.secrets` were readable by others; the user was told to `chmod 600` them |
-| Versions seen | code-server 4.141.0 → 4.143.1, `@devcontainers/cli` 0.89.0, sprite env 0.0.2-beta.8 → 0.0.4, Node 24.18.0 on the sprite, flyctl 0.5.34 → 0.5.42 |
+| Branch | `main`. The Sprites 2 / flyctl move (2026-12-26) is in the working tree, uncommitted unless a later commit says otherwise |
+| Platform | **Sprites 2 only.** New sprites are `sprites_2` by default. The user destroyed both Sprites 1 codespaces (`cs-ipm-simplified-1`, `cs-tend-1`) on 2026-12-26, so nothing on Sprites 1 is left to support |
+| Throwaway sprite | `cs-probe-v2` (Hello-World, last in devcontainer mode, `IDLE_TIMEOUT` 5m, `MAX_RAM_GB` 10). Destroy it once the user agrees |
+| Decided 2026-12-26 | Drop the standalone `sprite` CLI at once; `IDLE_TIMEOUT=never` for always on (`0` refused); `SWAP_SIZE` replaced by `MAX_CPUS`/`MAX_RAM_GB`; keep the URL's `private_access: admins` |
+| Versions seen | code-server 4.151.0, `@devcontainers/cli` 0.93.0, docker 29.1.3, sprite-env 0.1.0 (sprite version 2.0.23), Node 26 on the sprite, kernel 6.1.189-s2, flyctl 0.5.42 |
 
 ---
 
-## Open thread: `fly sprite` support (not started)
+## Sprites 2 move (2026-12-26): what changed
 
-Fly merged the Sprites CLI into flyctl in v0.5.20 ([changelog, 2026-12-02](https://fly.io/changelog/manage-sprites-from-the-fly-cli/)).
-`fly sprite` is an alias of `fly sprites`. Nothing says the standalone `sprite`
-binary is going away, so the plan is to support both:
-
-- A config setting, `SPRITE_CLI=auto|sprite|fly`. `auto` uses `sprite` if it is
-  installed, else `fly sprite`. The user has not yet said which `auto` should
-  prefer; ask.
-- One wrapper for every call. The flags used here are the same in both
-  (`create --skip-console --label`, `exec -s --no-stdin --tty --file`,
-  `checkpoint create --comment`, `destroy`, `-o`), **except `--json`**:
-  `sprite --json list` versus `fly sprite list --json`. Before the
-  subcommand, `fly` only prints usage. `destroy`'s skip-prompt flag also
-  differs (`--force` versus `--yes`), but the script lets `destroy` ask.
-- **To verify once there is access**, because the script depends on them:
-  the shape of `fly sprite list --json` (`.sprites[].name/status/url/url_settings.auth`);
-  that `exec` prints nothing extra on stdout (`push_files` reads the repo's
-  `origin` from it); `--file` uploads; and `--tty` for `ssh-auth`.
-- **Possibly simpler idle handling:** `fly sprite create --idle-timeout`
-  ("how long the sprite stays running once idle, from 10s to 24h") and
-  `fly sprite keep-awake`. If they do what they say, they could replace the
-  `keepalive` service and its Tasks API loop. Untested; change only if the
-  user wants it.
+- **Local:** `sp()` is `fly sprite`; `--json` after the subcommand; `-o`
+  only without `SPRITE_TOKEN`. New `idle_settings`, `resource_settings`,
+  `apply_sprite_settings` (create and sync) and `sprite_settings_line`
+  (status). `sleep` is the agent's tab check, then `fly sprite suspend`.
+  `SWAP_SIZE` and `IDLE_TIMEOUT` are no longer pushed to the agent.
+- **Agent:** keepalive service, Tasks API and swap code removed. Root-owned
+  uploads are chowned. dockerd is systemd's `docker.service` with
+  `SocketGroup=sprite`. Logs come from `sprite-env services logs` (no files
+  under `/.sprite/logs`). `register_editor_service` waits for, and if need be
+  clears, `:8080` (see `CLAUDE.md` §7).
+- **Not used, but available:** `--init systemd`, `--image` (a sprite built
+  from an OCI image), `--service` at create, `fly sprite keep-awake` (a
+  1-hour lease from outside; needs a full-access token), automations
+  (cron), `fork`, network policy.
 
 ---
 
@@ -105,6 +90,15 @@ binary is going away, so the plan is to support both:
 | Dotfiles leftovers cleanup (2026-12-15, user's two sprites) | After removing `~/.config/git/local`, the two symlinks and `~/dotfiles`, then `sync`: `commit.gpgsign`, `init.defaultBranch` and identity all come from `/etc/gitconfig`, no `DOTFILES_*` left in the sprite config, and only `GITHUB_TOKEN` in the shell |
 | `.claude/settings.json` deny rules | A `Read` of a nonexistent file under each denied directory is refused by the permission settings |
 | `FLY_API_TOKEN` for `fly sprite` (2026-12-26) | The token set in this Codespace is refused (see Start here). A macaroon from `fly tokens create`, or a `SPRITE_TOKEN`, has not been tried |
+| **Sprites 2 (2026-12-26, `cs-probe-v2`)** | Everything above was on Sprites 1; rows below are the re-checks and new results |
+| flyctl with `SPRITE_TOKEN` | `list`, `create`, `exec` with `--file` and `--no-stdin`, `checkpoint create`, `config`/`config update`, `suspend`, `stop --cold` all work from the script. `list --json` keeps the `.sprites[].name/status/url/url_settings.auth` shape. Stdout of `exec` is clean (upload notices go to stderr) |
+| Idle timeout | 2m: suspended at 2:00 after the last exec, a clock service confirmed it, woke in about 2 s with processes intact. `never` (`--no-auto-idle`): stayed up past the timeout. `sync` switches between them and `status` shows it. `0`, `5x`, `25h` and `MAX_RAM_GB=40` are refused |
+| `sleep` | `fly sprite suspend`: `suspended` 3 s later |
+| Native `create` | 21 s on an existing sprite (code-server install included) |
+| Devcontainer `create` | 55 s with the default image, using systemd's docker with the socket group drop-in, with `sprite` **not** in the docker group. Container user `vscode` is uid 1001; token and git identity present in `shell` |
+| Mode switches | native → devcontainer → native → devcontainer, each ending with the right listener on `:8080` after the `register_editor_service` fix |
+| Cold start, devcontainer | `fly sprite stop --cold`, then an exec: docker up via systemd, editor (socat to the container) answering about 10 s after boot |
+| Memory | 8 GiB shows about 0.7 GiB available until used, but a 4 GiB allocation succeeded (balloon) |
 | shellcheck | Clean on both scripts |
 
 ---
@@ -132,42 +126,43 @@ Built from documentation or reasoning only. Treat these as unproven:
   remote `ssh-add` as a raw `^C`, and the local trap also cleans up), and
   `sprite exec --tty` from Git Bash on Windows (mintty is not a native
   console, which some CLIs need `winpty` for).
-- **A real sprite reboot.** `cold` turned out to be a suspend, so the
-  boot-time service restart (dockerd, then editor, then `devcontainer up` on a
-  stopped container) was only simulated with `docker stop` plus a service
-  restart. The ssh-agent is expected to come back empty after one, with
-  `status` saying `locked`; not observed either.
+- **The Sprites 2 container watchdog.** After `docker stop` the editor did
+  not heal within 60 s, but a stale native code-server was holding `:8080`
+  at the time (since fixed). Re-test: stop the container, expect the editor
+  back within seconds.
+- **`ssh-auth` and `SSH_KEY` on Sprites 2**: the root-owned upload fix is in
+  `ssh-auth`, but not run. After a cold start the agent should come back
+  empty, with `status` saying `locked`.
+- **An open browser tab keeping a Sprites 2 sprite awake**, and the
+  countdown starting when it closes. Only execs were measured.
+- **`MAX_CPUS`/`MAX_RAM_GB` at `create`** on a new sprite (only `config
+  update` on an existing one was run), and over 16 GiB.
 - **A real key pushing over SSH**, as opposed to getting past host-key
   checking.
 - **`CODE_SERVER_VERSION`, `DEFAULT_IMAGE`, `SPRITE_ORG`.** (Per-codespace and
   per-repo secrets are now tested, as are `TIMEZONE` and `DEFAULT_MODE` in real use.)
-- **`IDLE_TIMEOUT` with a real browser tab**, devcontainer mode, and a full
-  30-minute run. Activity was simulated with single requests.
 - **`sleep` after a real tab is closed:** whether the proxy keeps a pooled
   connection open, which would make the open-tab warning fire falsely.
-- **Port forwarding through `<url>/proxy/<port>/`** and `sprite proxy`.
-- **`open` and `rm`** (`rm` relies on `sprite destroy`'s own prompt).
+- **Port forwarding through `<url>/proxy/<port>/`** and `fly sprite proxy`.
+- **`open` and `rm`** (`rm` relies on `fly sprite destroy`'s own prompt).
 - **The local CLI on Git Bash for Windows, or on macOS.** It was only run on
   Linux. Watch for `column` (possibly missing in Git Bash), `jq` (not bundled
   with Git for Windows), `stat -c` versus `stat -f`, and `readlink -f`.
 - **docker-in-docker inside a devcontainer on a sprite.** The sibling repo hit
-  missing legacy iptables tables on its 6.18 kernel. Sprites run 6.12-fly,
-  which has not been checked.
+  missing legacy iptables tables on its 6.18 kernel. Sprites 2 run
+  6.1.189-s2, which has not been checked.
 
 ---
 
 ## Suggested next steps
 
-1. Get access (Start here), then build `fly sprite` support (open thread
-   above) and test it on a throwaway sprite.
-2. Create a codespace for one real private repo with a `devcontainer.json`
-   and the user's real repo-scoped PAT. That covers most of the untested list
-   at once: a devcontainer editor in the browser, a private clone and push,
-   and signing in the container. No dotfiles are needed (`CLAUDE.md` §2).
-3. Run the local CLI from Git Bash on the Windows PC and fix whatever breaks.
-4. Check `IDLE_TIMEOUT` with a real browser tab: the tab's websocket should
-   keep the heartbeat beating, so `status` shows "last active 0m ago" while it
-   is open and counts up after it is closed.
+1. Commit the Sprites 2 move, once the user has looked at it, then destroy
+   `cs-probe-v2` (with their OK).
+2. Open a Sprites 2 codespace in the browser: check the idle countdown starts
+   when the tab closes, and the container watchdog.
+3. Create a codespace for one real private repo with a `devcontainer.json`
+   and the user's real repo-scoped PAT, with `SSH_KEY` and `ssh-auth`. That
+   covers most of the untested list at once.
+4. Run the local CLI from Git Bash on the Windows PC and fix whatever breaks.
 5. Consider a `gc` like the sibling repo's, for codespaces unused for 30 days.
-   Checkpoints and `last_running_at` from `sprite --json list` would be the
-   clock.
+   `last_running_at` from `fly sprite list --json` would be the clock.

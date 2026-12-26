@@ -2,7 +2,7 @@
 # codespace — the half of Sprites-Codespaces that lives *inside* the sprite.
 #
 # Installed to /usr/local/bin/codespace by `sprite-codespace create` and driven
-# by it over `sprite exec`. One sprite is one codespace, exactly like GitHub
+# by it over `fly sprite exec`. One sprite is one codespace, exactly like GitHub
 # Codespaces gives each codespace its own VM; the sprite URL is the editor.
 #
 #   codespace setup <git-url|-> <name> <auto|native|devcontainer>
@@ -14,8 +14,7 @@
 #   codespace status            mode, workspace, editor health
 #   codespace ssh-auth [<dir>]  load the uploaded SSH key into the sprite's agent
 #   codespace ssh-agent         the sprite service holding that agent
-#   codespace keepalive         the sprite service behind IDLE_TIMEOUT
-#   codespace sleep             idle now, until the editor is used again
+#   codespace sleep             check for open editor tabs before a suspend
 #
 # Two modes:
 #
@@ -94,12 +93,19 @@ secret_get() { secrets_json | jq -r --arg k "$1" '.[$k] // empty'; }
 
 # ---------------------------------------------------------------------------
 # Inbox: sprite-codespace uploads config, secrets and the optional signing key
-# into a 0700 directory (uploads land 0644), and this moves them into place.
+# into a 0700 directory, and this moves them into place. The directory is what
+# protects them: Sprites 1 landed uploads 0644, and Sprites 2 keeps the local
+# mode but makes them root's, which sprite cannot read once they are 0600.
+
+# Uploaded files become sprite's. -h, so a link is changed itself and never
+# what it points at.
+own_uploads() { sudo chown -h "$(id -u):$(id -g)" "$@"; }
 
 import_inbox() {
   sudo install -d -o "$(id -u)" -g "$(id -g)" -m 755 "$ROOT" "$CACHE" "$LOGDIR"
   install -d -m 700 "$GITDIR"
   [ -d "$INBOX" ] || return 0
+  find "$INBOX" -mindepth 1 -maxdepth 1 -exec sudo chown -h "$(id -u):$(id -g)" {} +
   if [ -f "$INBOX/config" ]; then install -m 644 "$INBOX/config" "$CONFIG"; fi
   if [ -f "$INBOX/secrets" ]; then install -m 600 "$INBOX/secrets" "$SECRETS"; fi
   if [ -f "$INBOX/signing_key" ]; then
@@ -157,29 +163,36 @@ install_code_server_native() {
 }
 
 install_docker() {
+  # Sprites 2 boots systemd, so the package's own docker.service runs dockerd
+  # and starts it at boot; nothing else may (a second dockerd fails on the pid
+  # file). Its overlayfs driver works as installed: the root is ext4 now, not
+  # the overlay Sprites 1 had.
   if ! command -v dockerd >/dev/null; then
     apt_install docker.io docker-buildx
   fi
-  if [ ! -f /etc/docker/daemon.json ]; then
-    # The sprite filesystem is an overlay; kernel 6.12+ nests overlay2 on it.
-    sudo install -d /etc/docker
-    echo '{ "storage-driver": "overlay2" }' | sudo tee /etc/docker/daemon.json >/dev/null
+  # The socket goes to sprite's primary group rather than docker's: the
+  # session running this setup started before any usermod, so it would not
+  # have the docker group until the next one.
+  local dropin=/etc/systemd/system/docker.socket.d/codespace.conf
+  local want
+  want=$(printf '[Socket]\nSocketGroup=%s\n' "$(id -gn)")
+  if [ "$(cat "$dropin" 2>/dev/null)" != "$want" ]; then
+    sudo install -d /etc/systemd/system/docker.socket.d
+    printf '%s\n' "$want" | sudo tee "$dropin" >/dev/null
+    sudo systemctl daemon-reload
+    sudo systemctl restart docker.socket docker.service
   fi
-  # No systemd on a sprite, so dockerd is a sprite service. --group sprite
-  # rather than the docker group: exec sessions and services do not pick up
-  # supplementary groups added after the sprite booted.
-  if ! sprite-env services get docker >/dev/null 2>&1; then
-    note "registering dockerd as a sprite service"
-    sprite-env services create docker --cmd /usr/bin/sudo \
-      --args "/usr/bin/dockerd,--group,$(id -gn)" --no-stream >/dev/null
-  fi
+  sudo systemctl enable --now docker.socket docker.service >/dev/null 2>&1 || true
+  # The sprite service that ran dockerd on Sprites 1, if this agent was ever
+  # run before the move.
+  sprite-env services delete docker >/dev/null 2>&1 || true
   local i
   for i in $(seq 60); do
     docker info >/dev/null 2>&1 && return 0
-    [ "$i" = 1 ] && sprite-env services start docker >/dev/null 2>&1 || true
     sleep 1
   done
-  die "dockerd did not come up — see /.sprite/logs/services/docker.log"
+  sudo journalctl -u docker.service -n 30 --no-pager >&2 || true
+  die "dockerd did not come up — its log is above"
 }
 
 install_devcontainer_cli() {
@@ -192,92 +205,10 @@ install_devcontainer_cli() {
   sudo ln -sf "$ROOT/devcontainer-cli/bin/devcontainer" /usr/local/bin/devcontainer
 }
 
-# Extra swap, on top of whatever the sprite platform provides.
-#
-# On /tmp: a local ext4 disk (/dev/vdb, "local-storage", about 20G). Not the
-# overlay root, where swapon refuses files, and no longer /var/lib/docker:
-# that is ext4 too, but on /dev/nbd0, a network block device, and swapping
-# to it made sprites unstable in real use. Local storage may not follow a
-# sprite to another host, and nothing re-runs swapon at boot (no fstab, no
-# systemd), so the editor service calls this on every start and the file is
-# recreated whenever it is missing. Never fatal: a codespace without the extra
-# swap still works.
-SWAPFILE=/tmp/swapfile
-# Where SWAP_SIZE used to put it. Swapped off and deleted on sight.
-SWAPFILE_OLD=/var/lib/docker/swapfile
-# /tmp's disk also carries /tmp itself and the sprite's service logs, and when
-# it filled up in a test the sprite stopped accepting connections ("Storage
-# not ready") and did not recover. So the swap file must always leave room
-# to spare, and is skipped with a warning when it would not.
-SWAP_MAX=8G
-SWAP_HEADROOM=2G
-
-swap_remove() {
-  sudo test -e "$1" || sudo test -L "$1" || return 0
-  note "removing $1"
-  # swapoff pulls its pages back into RAM, and can fail for want of it; the
-  # kernel then refuses to delete a file still in use. Neither is fatal.
-  sudo swapoff "$1" 2>/dev/null || true
-  sudo rm -f "$1" 2>/dev/null || note "warning: could not remove $1 (still in use as swap?)"
-}
-
-# The new file first, the old one after, so pages leaving the old swap have
-# somewhere to go besides RAM.
-ensure_swap() {
-  ensure_swap_file
-  swap_remove "$SWAPFILE_OLD"
-  return 0
-}
-
-ensure_swap_file() {
-  local size="${SWAP_SIZE:-}" want have max avail
-  [ -n "$size" ] || return 0
-  if [ "$size" = 0 ]; then
-    swap_remove "$SWAPFILE"
-    return 0
-  fi
-  case "$size" in
-    [1-9]*[MG]) want=$(numfmt --from=iec "$size" 2>/dev/null) || { note "warning: SWAP_SIZE='$size' is not a size — e.g. 2G"; return 0; } ;;
-    *) note "warning: SWAP_SIZE='$size' is not a size — e.g. 2G or 512M"; return 0 ;;
-  esac
-  max=$(numfmt --from=iec "$SWAP_MAX")
-  if [ "$want" -gt "$max" ]; then
-    note "warning: SWAP_SIZE='$size' is over the $SWAP_MAX maximum. Using $SWAP_MAX."
-    size=$SWAP_MAX; want=$max
-  fi
-
-  # /tmp is world-writable and fs.protected_symlinks is 0 on a sprite, so a
-  # link here would have root fallocate and mkswap whatever it points at.
-  if sudo test -L "$SWAPFILE"; then
-    note "warning: $SWAPFILE is a symlink — not touching it; remove it and run sync"
-    return 0
-  fi
-
-  have=$(sudo stat -c %s "$SWAPFILE" 2>/dev/null || echo 0)
-  if [ "$have" != "$want" ]; then
-    # The file being replaced frees its own space, so it counts as available.
-    avail=$(( $(df --output=avail -B1 /tmp | tail -1) + have ))
-    if [ "$avail" -lt $(( want + $(numfmt --from=iec "$SWAP_HEADROOM") )) ]; then
-      note "warning: /tmp has $(numfmt --to=iec "$avail") free; ${size} of swap plus $SWAP_HEADROOM spare does not fit — no extra swap"
-      return 0
-    fi
-    note "creating ${size} swap at $SWAPFILE"
-    swap_remove "$SWAPFILE" 2>/dev/null
-    { sudo fallocate -l "$size" "$SWAPFILE" \
-        && sudo chmod 600 "$SWAPFILE" \
-        && sudo mkswap -q "$SWAPFILE" >/dev/null; } \
-      || { sudo rm -f "$SWAPFILE"; note "warning: could not create $SWAPFILE"; return 0; }
-  fi
-  if ! swapon --show=NAME --noheadings | grep -qxF "$SWAPFILE"; then
-    sudo swapon "$SWAPFILE" || note "warning: swapon $SWAPFILE failed"
-  fi
-  return 0
-}
-
 # ---------------------------------------------------------------------------
 # SSH agent — the sibling repo's `ssh-auth`, moved onto the sprite
 #
-# Your PC's agent cannot be forwarded through `sprite exec`, so the agent runs
+# Your PC's agent cannot be forwarded through `fly sprite exec`, so the agent runs
 # here instead, as a sprite service. `sprite-codespace ssh-auth` uploads the
 # (passphrase-protected) key into tmpfs, ssh-add prompts for the passphrase on
 # your terminal, and the key file is deleted. From then on the decrypted key
@@ -309,7 +240,8 @@ ensure_ssh_agent() {
     [ "$i" = 1 ] && { sprite-env services start ssh-agent >/dev/null 2>&1 || true; }
     sleep 0.5
   done
-  die "ssh-agent did not come up — see /.sprite/logs/services/ssh-agent.log"
+  service_log ssh-agent >&2
+  die "ssh-agent did not come up — its log is above"
 }
 
 # GitHub's host keys, from GitHub's own API over https rather than trusted on
@@ -679,187 +611,61 @@ container_editor() {
 }
 
 # ---------------------------------------------------------------------------
-# Idle timeout — GitHub Codespaces' "stop after N minutes idle", in reverse
+# Idle — the platform's own now
 #
-# A sprite pauses about 30 s after its last activity, and a running service is
-# not activity, so closing the tab froze whatever was building in a terminal.
-# The Sprites Tasks API is the documented way to hold a sprite up: while a task
-# is registered it does not pause. Tasks live at most an hour, so the
-# `keepalive` service renews a 5-minute one every minute for as long as the
-# editor was in use within IDLE_TIMEOUT, then deletes it.
-#
-# "In use" is code-server's own heartbeat, as /healthz reports it. Measured on
-# a sprite: it beats on every real request, and every 60 s while a connection
-# (an open tab's websocket) stays up; polling /healthz itself does *not* beat,
-# so watching it cannot keep itself alive. 127.0.0.1:$EDITOR_PORT is the same
-# editor in both modes, through socat in devcontainer mode.
-#
-# Fails safe: if this service dies or the sprite stops, the task expires on
-# its own within 5 minutes. The loop itself is not activity either, so once
-# the task is gone the sprite pauses with the loop frozen inside it, and picks
-# up where it left off on the next wake.
+# Sprites 2 has a per-sprite idle timeout (10 s to 24 h) and an always-on
+# switch, so IDLE_TIMEOUT is applied by sprite-codespace with `fly sprite
+# config update`, and nothing here holds the sprite up. An open editor tab is
+# a connection to the URL, which counts as activity, so the timeout counts
+# from when the last tab closed. (Sprites 1 needed a keepalive service renewing
+# a Tasks API hold; that API is gone in Sprites 2.)
 
-KEEPALIVE_TASK=codespace-idle
-KEEPALIVE_TTL=5m
-KEEPALIVE_EVERY=60
-# Codespaces allows 5 to 240 minutes. The upper bound is kept, since every
-# minute held is billed; the lower one is not, so short values can be tested.
-IDLE_TIMEOUT_MAX=$((240 * 60))
-
-# IDLE_TIMEOUT in seconds; 0 means off. Codespaces' default is 30 minutes.
-idle_timeout_seconds() {
-  local v="${IDLE_TIMEOUT:-30m}" s
-  case "$v" in
-    0|off) echo 0; return ;;
-  esac
-  if [[ "$v" =~ ^([0-9]+)m$ ]]; then s=$(( 10#${BASH_REMATCH[1]} * 60 ))
-  elif [[ "$v" =~ ^([0-9]+)h$ ]]; then s=$(( 10#${BASH_REMATCH[1]} * 3600 ))
-  else
-    note "warning: IDLE_TIMEOUT='$v' is not a duration — e.g. 30m or 2h, or 0 for off. Using 30m."
-    s=1800
-  fi
-  if [ "$s" -gt "$IDLE_TIMEOUT_MAX" ]; then
-    note "warning: IDLE_TIMEOUT='$v' is over Codespaces' 240m maximum. Using 240m."
-    s=$IDLE_TIMEOUT_MAX
-  fi
-  echo "$s"
-}
-
-sprite_api() {
-  curl -fsS --max-time 5 --unix-socket /.sprite/api.sock \
-    -H "Content-Type: application/json" "$@"
-}
-task_hold()    { sprite_api -X PUT "http://sprite/v1/tasks/$KEEPALIVE_TASK" -d "{\"expire\": \"$KEEPALIVE_TTL\"}" >/dev/null; }
-task_release() { sprite_api -X DELETE "http://sprite/v1/tasks/$KEEPALIVE_TASK" >/dev/null 2>&1 || true; }
-
-# The editor's last heartbeat in epoch seconds; 0 if it has none, or is down.
-editor_heartbeat() {
-  local ms
-  ms=$(curl -fsS --max-time 3 "http://127.0.0.1:$EDITOR_PORT/healthz" 2>/dev/null \
-    | jq -r '.lastHeartbeat // 0' 2>/dev/null) || ms=0
-  [[ "$ms" =~ ^[0-9]+$ ]] || ms=0
-  echo $(( ms / 1000 ))
-}
-
-cmd_keepalive_service() {
-  load_config
-  local timeout last=0 beat now held=0
-  timeout=$(idle_timeout_seconds)
-  if [ "$timeout" = 0 ]; then
-    task_release
-    exit 0
-  fi
-  trap 'task_release; exit 0' TERM INT
-  # A previous run's hold (this service restarted by sync) is dropped, and
-  # re-taken on the first pass below if the editor is in use.
-  task_release
-  local mark
-  while true; do
-    beat=$(editor_heartbeat)
-    # The newest heartbeat ever seen, not just the current one: the editor
-    # restarting (sync, a container restart) resets it to 0, and that must
-    # not count as idle while you are still connected.
-    [ "$beat" -gt "$last" ] && last=$beat
-    # `codespace sleep` marks everything up to now as idle. Only a heartbeat
-    # after the mark, from the editor actually being used again, counts.
-    mark=$(idle_mark)
-    [ "$last" -gt "$mark" ] || last=0
-    now=$(date +%s)
-    if [ "$last" -gt 0 ] && [ $(( now - last )) -lt "$timeout" ]; then
-      if task_hold; then
-        [ "$held" = 1 ] || echo "holding the sprite awake: editor active $(( now - last ))s ago"
-        held=1
-      else
-        echo "warning: could not renew task $KEEPALIVE_TASK"
-      fi
-    elif [ "$held" = 1 ]; then
-      task_release
-      echo "idle for $(( (now - last) / 60 ))m — releasing; the sprite can pause"
-      held=0
-    fi
-    # In the background and waited on, so a TERM from `services stop` runs
-    # the trap now rather than after the sleep, which bash would otherwise
-    # finish first.
-    sleep "$KEEPALIVE_EVERY" & wait $!
-  done
-}
-
-# Registered whenever the timeout is on, and restarted so it rereads the
-# config; deleted, along with any task it held, when the timeout is 0.
-ensure_keepalive() {
-  if [ "$(idle_timeout_seconds)" = 0 ]; then
-    sprite-env services delete keepalive >/dev/null 2>&1 || true
-    task_release
-    return 0
-  fi
-  if sprite-env services get keepalive >/dev/null 2>&1; then
-    sprite-env services restart keepalive >/dev/null 2>&1 || true
-  else
-    sprite-env services create keepalive --cmd /usr/local/bin/codespace \
-      --args keepalive --no-stream >/dev/null
-  fi
-}
-
-keepalive_status() {
-  local timeout beat now mark
-  timeout=$(idle_timeout_seconds 2>/dev/null)
-  [ "$timeout" = 0 ] && { echo off; return; }
-  beat=$(editor_heartbeat); now=$(date +%s); mark=$(idle_mark)
-  local held="the sprite can pause"
-  sprite_api "http://sprite/v1/tasks/$KEEPALIVE_TASK" >/dev/null 2>&1 && held="holding the sprite awake"
-  if [ "$mark" -gt 0 ] && [ "$beat" -le "$mark" ]; then
-    echo "$(( timeout / 60 ))m; put to sleep $(( (now - mark) / 60 ))m ago, until the editor is used again; $held"
-  elif [ "$beat" = 0 ]; then
-    echo "$(( timeout / 60 ))m; editor not used since it started; $held"
-  else
-    echo "$(( timeout / 60 ))m; editor last active $(( (now - beat) / 60 ))m ago; $held"
-  fi
-}
-
-# When `codespace sleep` last ran, in epoch seconds; 0 if never.
-idle_mark() {
-  local m; m=$(state_get idle_since)
-  [[ "$m" =~ ^[0-9]+$ ]] && echo "$m" || echo 0
-}
-
-# Idle the codespace now instead of waiting out IDLE_TIMEOUT. Nothing to
-# undo: the next real use of the editor is newer than the mark and re-arms
-# the timeout by itself.
+# Run by `sprite-codespace sleep` just before it suspends the sprite: an open
+# tab is a connection to the editor port that reconnects at once, waking the
+# sprite straight back up. Our own probes are not connections that outlive
+# the call, so any established one is someone else's.
 cmd_sleep() {
-  load_config
-  if [ "$(idle_timeout_seconds)" = 0 ]; then
-    note "IDLE_TIMEOUT is off, so nothing is holding the sprite up already"
-    return 0
-  fi
-  state_set idle_since "$(date +%s)"
-  # Restarted rather than signalled: its TERM trap releases the task and it
-  # starts over reading the mark, so no renewal already in flight can land
-  # after the release.
-  sprite-env services restart keepalive >/dev/null 2>&1 || task_release
-  # An open tab is a connection to the editor port, and it re-beats every
-  # 60 s, so it would re-arm the timeout within a minute and keep the sprite
-  # awake on its own regardless. Our own probes are not connections that
-  # outlive the call, so any established one is someone else's.
   local conns
   conns=$(ss -Htn state established "( sport = :$EDITOR_PORT )" 2>/dev/null | wc -l)
   if [ "$conns" -gt 0 ]; then
-    note "warning: an editor tab still seems to be connected — close it, or it re-arms the"
-    note "         timeout within a minute and keeps the sprite awake by itself"
+    note "warning: an editor tab still seems to be connected — close it, or it wakes the sprite again"
   fi
-  note "idle now: the sprite pauses within about a minute of this command ending; the next use of the editor re-arms the ${IDLE_TIMEOUT:-30m} timeout"
+  return 0
+}
+
+# A sprite service's last lines. Sprites 2 has no log files under
+# /.sprite/logs; services' output is read back through sprite-env as JSON.
+service_log() {
+  sprite-env services logs "$1" --lines "${2:-30}" 2>/dev/null | jq -j '.events[]?.data // empty' 2>/dev/null || true
 }
 
 # ---------------------------------------------------------------------------
 # Commands
 
+editor_port_free() { [ -z "$(ss -Hltn "( sport = :$EDITOR_PORT )" 2>/dev/null)" ]; }
+
 register_editor_service() {
-  local mode="$1" needs=()
-  [ "$mode" = devcontainer ] && needs=(--needs docker)
   sprite-env services delete editor >/dev/null 2>&1 || true
+  # Seen once on Sprites 2 (2026-12-26), and not reproduced since: switching
+  # a codespace from native to devcontainer left the old code-server running
+  # after the delete. It kept the port, so the new editor's socat could not
+  # bind, and wait_for_editor took the old editor's /healthz for success. So
+  # wait for the port to be released, and clear it if it never is: nothing
+  # but the editor belongs on it.
+  local i pids
+  for i in $(seq 20); do editor_port_free && break; sleep 1; done
+  if ! editor_port_free; then
+    pids=$(sudo ss -Hltnp "( sport = :$EDITOR_PORT )" | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u)
+    note "warning: :$EDITOR_PORT is still held after deleting the editor service (pid ${pids//$'\n'/ }) — stopping it"
+    # shellcheck disable=SC2086
+    [ -n "$pids" ] && sudo kill $pids 2>/dev/null
+    for i in $(seq 10); do editor_port_free && break; sleep 1; done
+  fi
   # --http-port makes this the service behind the sprite URL, and makes the
-  # proxy start it on the first request after the sprite wakes.
+  # proxy start it on the first request after the sprite wakes. No --needs:
+  # dockerd is a systemd unit now, and container_editor waits for it.
   sprite-env services create editor --cmd /usr/local/bin/codespace --args editor \
-    --http-port "$EDITOR_PORT" "${needs[@]}" --no-stream >/dev/null
+    --http-port "$EDITOR_PORT" --no-stream >/dev/null
 }
 
 wait_for_editor() {
@@ -869,7 +675,7 @@ wait_for_editor() {
     curl -fsS -o /dev/null --max-time 2 "http://127.0.0.1:$EDITOR_PORT/healthz" 2>/dev/null && return 0
     sleep 1
   done
-  tail -n 30 /.sprite/logs/services/editor.log >&2 || true
+  service_log editor >&2
   die "the editor did not answer on :$EDITOR_PORT"
 }
 
@@ -879,7 +685,6 @@ cmd_setup() {
   import_inbox
   load_config
   apt_install git jq socat curl ca-certificates
-  ensure_swap
   ensure_github_known_hosts
   ensure_ssh_agent
 
@@ -923,16 +728,14 @@ cmd_setup() {
     *) die "mode must be auto, native or devcontainer" ;;
   esac
 
-  register_editor_service "$mode"
+  register_editor_service
   wait_for_editor
-  ensure_keepalive
   note "ready"
 }
 
 cmd_refresh() {
   import_inbox
   load_config
-  ensure_swap
   ensure_github_known_hosts
   ensure_ssh_agent
   local name mode
@@ -947,7 +750,6 @@ cmd_refresh() {
   # terminals the new environment.
   sprite-env services restart editor >/dev/null
   wait_for_editor
-  ensure_keepalive
 }
 
 cmd_rebuild() {
@@ -978,8 +780,8 @@ cmd_shell() {
 }
 
 cmd_logs() {
-  echo "--- editor service (/.sprite/logs/services/editor.log)"
-  tail -n 40 /.sprite/logs/services/editor.log 2>/dev/null || true
+  echo "--- editor service (sprite-env services logs editor)"
+  service_log editor 40
   if [ "$(state_get mode)" = devcontainer ]; then
     local cid; cid=$(container_id)
     if [ -n "$cid" ]; then
@@ -999,9 +801,8 @@ cmd_status() {
       agent="locked — run: sprite-codespace ssh-auth $(state_get name)"
     fi
   fi
-  load_config
-  printf 'name:      %s\nmode:      %s\nworkspace: %s\neditor:    %s\nssh key:   %s\nidle:      %s\n' \
-    "$(state_get name)" "$(state_get mode)" "$(state_get workspace)" "$health" "$agent" "$(keepalive_status)"
+  printf 'name:      %s\nmode:      %s\nworkspace: %s\neditor:    %s\nssh key:   %s\n' \
+    "$(state_get name)" "$(state_get mode)" "$(state_get workspace)" "$health" "$agent"
 }
 
 # <dir> is the 0700 tmpfs directory sprite-codespace uploaded key and key.pub
@@ -1029,6 +830,7 @@ cmd_ssh_auth() {
     return 0
   fi
   [ -f "$dir/key" ] || die "the key is locked and none was uploaded — run: sprite-codespace ssh-auth $(state_get name)"
+  own_uploads "$dir/key" "$dir/key.pub"
   chmod 600 "$dir/key"
   # Prompts on the terminal sprite-codespace allocated. Never an askpass: a
   # sprite has no display, and ssh-add would wait on nothing.
@@ -1054,7 +856,6 @@ cmd_ssh_agent_service() {
 
 cmd_editor() {
   load_config
-  ensure_swap
   case "$(state_get mode)" in
     native) native_editor ;;
     devcontainer) container_editor ;;
@@ -1072,7 +873,6 @@ case "${1:-}" in
   status)  cmd_status ;;
   ssh-auth)  shift; cmd_ssh_auth "$@" ;;
   ssh-agent) cmd_ssh_agent_service ;;
-  keepalive) cmd_keepalive_service ;;
   sleep)     cmd_sleep ;;
   # The whole header comment, up to the first non-comment line.
   *) awk 'NR > 1 && !/^#/ { exit } NR > 1' "$0" | sed 's/^# \{0,1\}//' >&2; exit 1 ;;

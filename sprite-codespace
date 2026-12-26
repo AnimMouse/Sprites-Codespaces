@@ -4,7 +4,8 @@
 # One sprite per codespace. Its URL, https://<sprite>-<org>.sprites.app, is a
 # VS Code (code-server) editor on the repo, behind the sprite's own Fly.io
 # login. Runs on your machine; everything it does to the sprite goes through
-# the `sprite` CLI, so you need to have run `sprite login` once.
+# flyctl's `fly sprite`, so you need `fly auth login` done once, or a Sprites
+# token in SPRITE_TOKEN.
 #
 #   sprite-codespace create <repo> [--name N] [--mode auto|native|devcontainer]
 #   sprite-codespace new <name> [--mode ...]     an empty workspace, no repo
@@ -16,7 +17,7 @@
 #   sprite-codespace logs <name>                 editor logs, when the URL fails
 #   sprite-codespace checkpoint <name> [comment] snapshot the whole sprite
 #   sprite-codespace ssh-auth <name>             unlock SSH_KEY into the sprite's ssh-agent
-#   sprite-codespace sleep <name>                idle it now, until the editor is used again
+#   sprite-codespace sleep <name>                suspend it now; the next request wakes it
 #   sprite-codespace rm <name>                   destroy the sprite (asks first)
 #
 # <repo> is owner/repo, github.com/owner/repo, or any git URL.
@@ -58,11 +59,16 @@ load_config() {
   done < <(conf_dirs)
   PREFIX="${SPRITE_PREFIX-$PREFIX_DEFAULT}"
   SPRITE_ARGS=()
-  [ -n "${SPRITE_ORG:-}" ] && SPRITE_ARGS+=(-o "$SPRITE_ORG")
+  # A Sprites token already decides the org, and flyctl warns on every call
+  # that -o is ignored when one is set.
+  [ -n "${SPRITE_ORG:-}" ] && [ -z "${SPRITE_TOKEN:-}" ] && SPRITE_ARGS+=(-o "$SPRITE_ORG")
   return 0
 }
 
-command -v sprite >/dev/null || die "the sprite CLI is not installed — https://sprites.dev"
+# flyctl, not the standalone `sprite` CLI: Fly merged the Sprites CLI into it
+# (v0.5.20, 2026-12-02), and only flyctl is used here from 2026-12-26 on.
+FLY=$(command -v fly || command -v flyctl) \
+  || die "flyctl is not installed — https://fly.io/docs/flyctl/install/"
 command -v jq >/dev/null || die "jq is required"
 
 slugify() { echo "$1" | tr '[:upper:]' '[:lower:]' | sed 's![^a-z0-9-]!-!g; s!--*!-!g; s!^-*!!; s!-*$!!'; }
@@ -73,9 +79,22 @@ sprite_name() {
   case "$n" in "$PREFIX"*) echo "$n" ;; *) echo "$PREFIX$n" ;; esac
 }
 
-sp() { sprite "${SPRITE_ARGS[@]}" "$@"; }
+sp() { "$FLY" sprite "${SPRITE_ARGS[@]}" "$@"; }
 
-sprite_json() { sp --json list | jq -c --arg n "$1" '.sprites[]? | select(.name == $n)'; }
+# Every lookup starts here, so this is where a login problem shows first.
+sprite_list() {
+  local out
+  if ! out=$(sp list --json "$@"); then
+    # A Sprites token (the dashboard's Sprites → Tokens page) in FLY_API_TOKEN
+    # is refused with a 401; flyctl reads that kind from SPRITE_TOKEN.
+    [ -n "${FLY_API_TOKEN:-}" ] && [ -z "${SPRITE_TOKEN:-}" ] \
+      && note "FLY_API_TOKEN is set: if it is a Sprites token, put it in SPRITE_TOKEN instead"
+    die "fly sprite list failed — log in with 'fly auth login', or set SPRITE_TOKEN"
+  fi
+  printf '%s\n' "$out"
+}
+
+sprite_json() { sprite_list | jq -c --arg n "$1" '.sprites[]? | select(.name == $n)'; }
 
 require_sprite() {
   [ -n "$(sprite_json "$1")" ] || die "no sprite named $1 — 'sprite-codespace list'"
@@ -86,7 +105,7 @@ require_sprite() {
 require_private_url() {
   local auth
   auth=$(sprite_json "$1" | jq -r '.url_settings.auth // "sprite"')
-  [ "$auth" = public ] && die "$1's URL is public — anyone could open the editor. Run: sprite config update --url-auth sprite -s $1"
+  [ "$auth" = public ] && die "$1's URL is public — anyone could open the editor. Run: fly sprite config update --url-auth sprite $1"
   return 0
 }
 
@@ -225,7 +244,7 @@ stage_config() {
   GIT_NAME="${GIT_NAME:-$(git config user.name 2>/dev/null || true)}"
   GIT_EMAIL="${GIT_EMAIL:-$(git config user.email 2>/dev/null || true)}"
   for v in GIT_NAME GIT_EMAIL DOTFILES_REPOSITORY DOTFILES_INSTALL_COMMAND \
-           TIMEZONE CODE_SERVER_VERSION DEFAULT_IMAGE SWAP_SIZE IDLE_TIMEOUT; do
+           TIMEZONE CODE_SERVER_VERSION DEFAULT_IMAGE; do
     [ -n "${!v:-}" ] && printf '%s=%q\n' "$v" "${!v}" >> "$out"
   done
   return 0
@@ -278,11 +297,86 @@ push_files() {
 agent() {
   local sname="$1"; shift
   sp exec -s "$sname" --no-stdin "${PUSH_ARGS[@]}" -- bash -c \
-    'sudo install -m 755 /tmp/codespace-agent /usr/local/bin/codespace && rm -f /tmp/codespace-agent && exec codespace "$@"' \
+    'sudo install -m 755 /tmp/codespace-agent /usr/local/bin/codespace && sudo rm -f /tmp/codespace-agent && exec codespace "$@"' \
     _ "$@"
 }
 
 sprite_url() { sprite_json "$1" | jq -r '.url // empty'; }
+
+# ---------------------------------------------------------------------------
+# Sprite settings — Sprites 2's idle policy and resources, set from here with
+# fly sprite create / config update, since they belong to the sprite and not
+# to anything running on it.
+#
+# IDLE_TIMEOUT is how long the sprite stays up once nothing uses it: no editor
+# tab, exec or shell open. An open tab is a connection, so this counts from
+# when the last one closed, as with Codespaces' idle timeout. Then the sprite
+# suspends: processes and memory are kept, and the next request resumes it in
+# seconds. `never` keeps it running until it is stopped, billed all the time.
+# The platform allows 10s to 24h.
+#
+# MAX_CPUS (1-16) and MAX_RAM_GB (up to 32) replace SWAP_SIZE: Sprites 2 has
+# no local disk for a swap file, and memory itself is now a setting. On an
+# existing sprite they apply at its next cold start.
+
+# Fills IDLE_CREATE (flags for create) and IDLE_UPDATE (for config update),
+# which differ: create has no --auto-idle.
+idle_settings() {
+  local v="${IDLE_TIMEOUT:-30m}" n secs=0
+  case "$v" in
+    never) IDLE_CREATE=(--no-auto-idle); IDLE_UPDATE=(--no-auto-idle); return 0 ;;
+    0|off) die "IDLE_TIMEOUT=$v: for a codespace that never sleeps, set IDLE_TIMEOUT=never (billed while it runs)" ;;
+  esac
+  if [[ "$v" =~ ^([0-9]+)(s|m|h)$ ]]; then
+    n=$(( 10#${BASH_REMATCH[1]} ))
+    case "${BASH_REMATCH[2]}" in s) secs=$n ;; m) secs=$(( n * 60 )) ;; h) secs=$(( n * 3600 )) ;; esac
+  fi
+  [ "$secs" -ge 10 ] && [ "$secs" -le 86400 ] \
+    || die "IDLE_TIMEOUT='$v' is not a duration from 10s to 24h (e.g. 30m, 2h), or never"
+  IDLE_CREATE=(--idle-timeout "$v")
+  IDLE_UPDATE=(--auto-idle --idle-timeout "$v")
+}
+
+resource_settings() {
+  RESOURCES=()
+  if [ -n "${MAX_CPUS:-}" ]; then
+    [[ "$MAX_CPUS" =~ ^[0-9]+$ ]] && [ "$MAX_CPUS" -ge 1 ] && [ "$MAX_CPUS" -le 16 ] \
+      || die "MAX_CPUS='$MAX_CPUS' must be a whole number from 1 to 16"
+    RESOURCES+=(--max-cpus "$MAX_CPUS")
+  fi
+  if [ -n "${MAX_RAM_GB:-}" ]; then
+    if ! { [[ "$MAX_RAM_GB" =~ ^[0-9]+(\.[0-9]+)?$ ]] \
+           && awk -v m="$MAX_RAM_GB" 'BEGIN { exit !(m > 0 && m <= 32) }'; }; then
+      die "MAX_RAM_GB='$MAX_RAM_GB' must be a number of GiB up to 32"
+    fi
+    # The suspend limit is from the API docs; not tried here.
+    awk -v m="$MAX_RAM_GB" 'BEGIN { exit !(m > 16) }' \
+      && note "note: over 16 GiB a sprite cannot suspend; idling warm-stops it instead, which ends its processes"
+    RESOURCES+=(--max-ram-gb "$MAX_RAM_GB")
+  fi
+  return 0
+}
+
+# Settings for an existing sprite. Idle applies at once; resources at the next
+# cold start, which is said only when they actually change.
+apply_sprite_settings() {
+  local sname="$1" before after
+  before=$(sp config --json "$sname" | jq -c '.resources | {max_cpus, max_ram_gb}')
+  sp config update "$sname" "${IDLE_UPDATE[@]}" "${RESOURCES[@]}" >/dev/null
+  after=$(sp config --json "$sname" | jq -c '.resources | {max_cpus, max_ram_gb}')
+  [ "$before" = "$after" ] \
+    || note "CPU/memory changed ($after): they take effect at the sprite's next cold start"
+  return 0
+}
+
+# One line for `status`: the idle policy and resources the sprite has now.
+sprite_settings_line() {
+  sp config --json "$1" | jq -r '.resources |
+    (if .auto_idle == false then "never sleeps (always on, billed while running)"
+     else "suspends after \((.idle_timeout_ms // 30000) / 1000 | if . >= 3600 and . % 3600 == 0 then "\(. / 3600)h"
+          elif . >= 60 and . % 60 == 0 then "\(. / 60)m" else "\(.)s" end) idle" end)
+    + "; \(.max_cpus) CPUs, \(.max_ram_gb) GiB"'
+}
 
 cmd_create() {
   local target="" name="" mode="${DEFAULT_MODE:-auto}" url
@@ -309,12 +403,15 @@ cmd_create() {
   local sname; sname=$(sprite_name "$name")
   name="${sname#"$PREFIX"}"
   [ -n "$name" ] || die "could not work out a name — pass --name"
+  idle_settings
+  resource_settings
 
   if [ -n "$(sprite_json "$sname")" ]; then
     note "sprite $sname exists — re-running setup on it"
+    apply_sprite_settings "$sname"
   else
     note "creating sprite $sname"
-    sp create --skip-console --label codespace "$sname" >/dev/null
+    sp create --skip-console --label codespace "${IDLE_CREATE[@]}" "${RESOURCES[@]}" "$sname" >/dev/null
   fi
   require_private_url "$sname"
 
@@ -330,7 +427,7 @@ cmd_create() {
   echo "  $(sprite_url "$sname")"
   echo
   echo "  Sign in with your Fly.io account when asked; only members of the org get in."
-  echo "  Forwarded ports: <url>/proxy/<port>/, or locally with: sprite proxy -s $sname <port>"
+  echo "  Forwarded ports: <url>/proxy/<port>/, or locally with: fly sprite proxy -s $sname <port>"
 
   if [ -n "${SSH_KEY:-}" ]; then
     echo
@@ -379,7 +476,7 @@ cmd_new() {
 }
 
 cmd_list() {
-  sp --json list --prefix "$PREFIX" \
+  sprite_list --prefix "$PREFIX" \
     | jq -r '.sprites[]? | [.name, .status, .url] | @tsv' \
     | { printf 'NAME\tSTATUS\tURL\n'; cat; } | column -t -s "$(printf '\t')"
 }
@@ -403,9 +500,9 @@ cmd_shell() {
   require_sprite "$sname"
   [ "${1:-}" = -- ] && shift
   if [ $# -gt 0 ]; then
-    exec sprite "${SPRITE_ARGS[@]}" exec -s "$sname" --no-stdin -- codespace shell -- "$*"
+    exec "$FLY" sprite "${SPRITE_ARGS[@]}" exec -s "$sname" --no-stdin -- codespace shell -- "$*"
   fi
-  exec sprite "${SPRITE_ARGS[@]}" exec -s "$sname" --tty -- codespace shell
+  exec "$FLY" sprite "${SPRITE_ARGS[@]}" exec -s "$sname" --tty -- codespace shell
 }
 
 cmd_sync() {
@@ -413,6 +510,9 @@ cmd_sync() {
   local sname; sname=$(sprite_name "$1")
   require_sprite "$sname"
   require_private_url "$sname"
+  idle_settings
+  resource_settings
+  apply_sprite_settings "$sname"
   push_files "$sname" "${sname#"$PREFIX"}"
   agent "$sname" refresh
   note "synced $sname"
@@ -424,6 +524,24 @@ cmd_passthrough() {
   local sname; sname=$(sprite_name "$1")
   require_sprite "$sname"
   sp exec -s "$sname" --no-stdin -- codespace "$sub"
+}
+
+cmd_status() {
+  [ $# -eq 1 ] || usage
+  local sname; sname=$(sprite_name "$1")
+  require_sprite "$sname"
+  sp exec -s "$sname" --no-stdin -- codespace status
+  printf 'sprite:    %s\n' "$(sprite_settings_line "$sname")"
+}
+
+# The agent only checks for a connected tab, which would wake the sprite
+# straight back up; the suspend itself is the platform's.
+cmd_sleep() {
+  [ $# -eq 1 ] || usage
+  local sname; sname=$(sprite_name "$1")
+  require_sprite "$sname"
+  sp exec -s "$sname" --no-stdin -- codespace sleep
+  sp suspend "$sname"
 }
 
 cmd_checkpoint() {
@@ -439,7 +557,7 @@ cmd_rm() {
   require_sprite "$sname"
   echo "This destroys $sname: its files, unpushed commits and every checkpoint." >&2
   echo "Check first with: sprite-codespace shell ${sname#"$PREFIX"} -- git status" >&2
-  # sprite destroy asks for confirmation itself.
+  # fly sprite destroy asks for confirmation itself.
   sp destroy "$sname"
 }
 
@@ -453,8 +571,8 @@ case "${1:-}" in
   sync)       shift; cmd_sync "$@" ;;
   rebuild)    shift; cmd_passthrough rebuild "$@" ;;
   logs)       shift; cmd_passthrough logs "$@" ;;
-  status)     shift; cmd_passthrough status "$@" ;;
-  sleep)      shift; cmd_passthrough sleep "$@" ;;
+  status)     shift; cmd_status "$@" ;;
+  sleep)      shift; cmd_sleep "$@" ;;
   checkpoint) shift; cmd_checkpoint "$@" ;;
   ssh-auth)   shift; cmd_ssh_auth "$@" ;;
   rm|delete)  shift; cmd_rm "$@" ;;

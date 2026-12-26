@@ -3,7 +3,8 @@
 # (gitignored in this repo). The local file is read second, so it wins.
 # Plain shell assignments; every line is optional.
 
-# Sprites org, if you belong to more than one (default: the CLI's selected org).
+# Sprites org, if you belong to more than one (default: flyctl's selected org).
+# Ignored with SPRITE_TOKEN set: the token decides the org.
 #SPRITE_ORG=
 
 # Prefix that marks a sprite as a codespace. `list` shows only these.
@@ -45,14 +46,15 @@
 # Image for --devcontainer on a repo with no devcontainer.json.
 #DEFAULT_IMAGE=mcr.microsoft.com/devcontainers/base:ubuntu26.04
 
-# Extra swap at /tmp/swapfile (the sprite's local disk, about 20G), re-enabled
-# and recreated if missing whenever the editor starts. At most 8G, and skipped
-# with a warning unless 2G of /tmp stays free: a full /tmp disk stops the
-# sprite. Change it and `sprite-codespace sync` to resize; 0 removes the file.
-#SWAP_SIZE=2G
-
-# Like Codespaces' idle timeout: how long the sprite stays up after the editor
-# was last used (tab closed), so builds keep running; then it sleeps. Default
-# 30m, max 4h (240m); 0 turns it off, so the sprite sleeps ~30s after you
-# leave. Compute is billed the whole time it is up.
+# Like Codespaces' idle timeout: how long the sprite stays up once nothing is
+# using it (every editor tab closed, no shell or exec open), so builds keep
+# running; then it suspends, and the next request resumes it in seconds.
+# 10s to 24h, default 30m. `never` keeps it running until stopped. Compute is
+# billed the whole time it is up. Applied on create and sync.
 #IDLE_TIMEOUT=30m
+
+# CPUs (1-16) and memory in GiB (up to 32); the platform defaults are 8 and 8.
+# Over 16 GiB a sprite cannot suspend, only warm-stop, which ends its
+# processes. Applied on create; on sync, at the sprite's next cold start.
+#MAX_CPUS=8
+#MAX_RAM_GB=8

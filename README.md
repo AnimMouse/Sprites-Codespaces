@@ -23,14 +23,17 @@ the same model, but nothing runs on your PC.
 | `devcontainer.json` | yes | yes | yes, with the real devcontainer CLI |
 | No `devcontainer.json` | universal image | `base:ubuntu` image | the sprite itself: node, python, go, rust, java, ruby, bun, deno ... |
 | What persists | `/workspaces` | `/persist` | **the whole sprite** and checkpoints |
-| Idle | stops after 30 min | always on | stays up 30 min (`IDLE_TIMEOUT`) after you close the tab, then sleeps; wakes on the next request |
+| Idle | stops after 30 min | always on | stays up 30 min (`IDLE_TIMEOUT`) after you close the tab, then suspends; wakes on the next request. `never` for always on |
 | Secrets | Codespaces secrets | `/persist/codespace/secrets` | `~/.config/sprite-codespace/secrets` |
-| Forwarded ports | `*-3000.app.github.dev` | ports on localhost | `<url>/proxy/3000/` or `sprite proxy 3000` |
+| Forwarded ports | `*-3000.app.github.dev` | ports on localhost | `<url>/proxy/3000/` or `fly sprite proxy 3000` |
 
 ## Setup
 
-You need the [`sprite` CLI](https://sprites.dev), logged in (`sprite login`),
-plus `bash`, `jq` and, optionally, `gh`. On Windows, use Git Bash (install
+You need [flyctl](https://fly.io/docs/flyctl/install/) 0.5.20 or later, logged
+in with `fly auth login`, or a Sprites token (from the Fly.io dashboard's
+Sprites → Tokens page) in `SPRITE_TOKEN`. Not in `FLY_API_TOKEN`: flyctl
+refuses that kind of token there. The standalone `sprite` CLI is no longer
+used. You also need `bash`, `jq` and, optionally, `gh`. On Windows, use Git Bash (install
 `jq` separately), or run it from the NixOS VM or a GitHub Codespace.
 
 ```bash
@@ -151,7 +154,7 @@ sprite-codespace ssh-auth repo    # asks for the passphrase; a no-op if already 
 ```
 
 Each codespace runs its own `ssh-agent` as a sprite service. Your PC's agent
-can't be forwarded through `sprite exec`. `ssh-auth` uploads the key into
+can't be forwarded through `fly sprite exec`. `ssh-auth` uploads the key into
 tmpfs, `ssh-add` asks for the passphrase in your terminal, and the key file is
 deleted. The decrypted key then lives only in that agent's memory. It survives
 the sprite sleeping, but not a reboot. `SSH_AUTH_SOCK` points at the agent in
@@ -172,7 +175,7 @@ gives up after 2 minutes and the uploaded key file is removed.
 ```bash
 sprite-codespace create owner/repo        # new codespace (about 30s native, 2-4 min with a devcontainer)
 sprite-codespace new scratch              # empty workspace, no repo
-sprite-codespace list                     # name, running/warm/cold, URL
+sprite-codespace list                     # name, running/suspended/cold, URL
 sprite-codespace open repo                # the URL, in your browser
 sprite-codespace shell repo               # a terminal in the workspace (inside the container, if any)
 sprite-codespace shell repo -- npm test   # one-shot
@@ -180,8 +183,8 @@ sprite-codespace sync repo                # after changing secrets, config or yo
 sprite-codespace rebuild repo             # after changing devcontainer.json
 sprite-codespace checkpoint repo "before upgrade"
 sprite-codespace ssh-auth repo            # unlock SSH_KEY into the sprite's agent
-sprite-codespace status repo              # mode, editor health, SSH key locked or not, idle timer
-sprite-codespace sleep repo               # idle it now instead of waiting out IDLE_TIMEOUT
+sprite-codespace status repo              # mode, editor health, SSH key locked or not, idle timeout, CPUs/memory
+sprite-codespace sleep repo               # suspend it now instead of waiting out IDLE_TIMEOUT
 sprite-codespace logs repo                # when the URL doesn't load
 sprite-codespace rm repo                  # destroy it (asks first)
 ```
@@ -195,7 +198,7 @@ it doesn't start over.
 - **native**: the sprite is the machine and code-server runs on it directly.
   The sprite image already has most language toolchains installed, so there is
   nothing to build. This is used when the repo has no `devcontainer.json`.
-- **devcontainer**: dockerd runs as a sprite service, the official
+- **devcontainer**: dockerd runs under the sprite's systemd, the official
   devcontainer CLI builds `.devcontainer/devcontainer.json` (features,
   `postCreateCommand` and so on), and code-server runs inside the container.
   This is used when the repo has a `devcontainer.json`. Extensions and settings
@@ -211,58 +214,59 @@ The sprite URL serves the editor, and the editor proxies everything else.
 Start a dev server on port 3000 and open
 `https://cs-repo-<org>.sprites.app/proxy/3000/`, or use `/absproxy/3000/` for
 apps that expect to be served from the root. You can also forward the port to
-your machine with `sprite proxy -s cs-repo 3000`.
+your machine with `fly sprite proxy -s cs-repo 3000`.
 
 ## How it works
 
 ```
 your machine                                  sprite cs-repo
 ──────────────                                ─────────────────────────────────────────
-sprite-codespace ──sprite exec──▶  /usr/local/bin/codespace  (sprite/codespace)
-                   (+ uploads:      ├─ /workspaces/repo          the clone
-                    config,         ├─ /opt/codespace/{config,secrets,git/}
-                    secrets,        └─ sprite services:
-                    signing key)       editor  (http_port 8080, behind the sprite URL)
-                                         native:       code-server on the workspace
-                                         devcontainer: devcontainer up → code-server in
-                                                       the container → socat :8080
-                                       docker     (devcontainer mode only)
-                                       ssh-agent  (when SSH_KEY is set)
-                                       keepalive  (unless IDLE_TIMEOUT=0)
+sprite-codespace ──fly sprite exec──▶  /usr/local/bin/codespace  (sprite/codespace)
+                   (+ uploads:          ├─ /workspaces/repo          the clone
+                    config,             ├─ /opt/codespace/{config,secrets,git/}
+                    secrets,            ├─ sprite services:
+                    signing key)        │    editor  (http_port 8080, behind the sprite URL)
+                                        │      native:       code-server on the workspace
+                                        │      devcontainer: devcontainer up → code-server in
+                                        │                    the container → socat :8080
+                                        │    ssh-agent  (when SSH_KEY is set)
+                                        └─ systemd: docker.service (devcontainer mode only)
+sprite-codespace ──fly sprite config update──▶  idle timeout, CPUs, memory
 ```
 
 - **The URL is the login.** The sprite URL uses `sprite` auth, which means a
-  Fly.io sign-in restricted to org members. That is why code-server runs with
+  Fly.io sign-in restricted to the org's admins (Sprites 2's default; `fly
+  sprite config update --private-access org_users` widens it to every
+  member). That is why code-server runs with
   `--auth none`. `sprite-codespace` refuses to work on a sprite whose URL has
   been made public, because anyone could then open the editor and its
   terminal.
-- **Sleeping and waking.** Sprites pause when there are no HTTP requests or
-  sessions. Opening the URL again wakes the sprite, services restart, and the
+- **Sleeping and waking.** An idle sprite *suspends*: its memory is saved,
+  so processes, terminals and the dev container carry on where they were when
+  the next request wakes it, in a couple of seconds. After a cold start (the
+  platform drops the saved memory after a while), systemd starts docker, the
   editor service runs `devcontainer up` again, which also runs
-  `postStartCommand`. A devcontainer codespace can take a few seconds to
-  answer after a cold start, so if the first load fails, refresh.
-- **Idle timeout.** On its own, a sprite pauses about 30 seconds after the
-  last request, which would freeze a build the moment you close the tab. So,
-  as in Codespaces, it stays up until the editor has been unused for
-  `IDLE_TIMEOUT` (default `30m`, at most `4h`, `0` turns it off), then
-  sleeps. A `keepalive` service holds a [Sprites
-  task](https://docs.sprites.dev/keeping-sprites-running/) while the editor's
-  heartbeat is recent. If that service dies, the hold expires by itself
-  within 5 minutes. "Unused" means no tab open: an open tab counts as in use,
-  as it already kept the sprite awake. `sprite-codespace status <name>` shows
-  where the timer is. Compute is billed while the sprite is awake, so the
-  timeout is a cost, and the reason it has a maximum.
+  `postStartCommand`, and the editor answers within about 10 seconds of boot.
+  If the first load fails, refresh.
+- **Idle timeout.** As in Codespaces, a codespace stays up until nothing has
+  used it for `IDLE_TIMEOUT` (default `30m`, 10s to 24h), then suspends. An
+  open editor tab is a connection to the URL and counts as use, so the timer
+  starts when you close the last tab, and a build left running in a terminal
+  keeps going until then. `IDLE_TIMEOUT=never` keeps the sprite running until
+  it is stopped. This is the sprite's own idle setting (Sprites 2), applied
+  with `fly sprite config update` on `create` and `sync`; `sprite-codespace
+  status <name>` shows it. Compute is billed while the sprite is up.
 
-  To skip the wait, close the tab and run `sprite-codespace sleep <name>`.
-  The hold is released, and the sprite pauses within about a minute.
-  Anything running in its terminals is frozen, not killed, and resumes when
-  the sprite wakes. There's nothing to undo: the next time you use the editor,
-  the timeout is back on. Close the tab first, because an open tab counts as
-  use; the command warns if one still seems connected.
+  To skip the wait, close the tab and run `sprite-codespace sleep <name>`,
+  which suspends it at once. Close the tab first: an open tab reconnects and
+  wakes the sprite again, and the command warns if one still seems connected.
+- **CPUs and memory.** 8 and 8 GiB by default; `MAX_CPUS` (1-16) and
+  `MAX_RAM_GB` (up to 32) change them, at create or on the next cold start.
+  Over 16 GiB a sprite cannot suspend, so idling stops its processes instead.
 - **Persistence.** The entire sprite filesystem persists, including `$HOME`,
   installed packages, docker images and `/workspaces/*`, so this is more
   persistent than real Codespaces. `create` takes a checkpoint of the fresh
-  codespace, and `sprite restore` rolls back to it.
+  codespace, and `fly sprite restore` rolls back to it.
 - **No secrets in URLs or command lines.** Secrets are uploaded as files into
   a `0700` inbox, then moved to `/opt/codespace/secrets` (`0600`) and
   `~/.codespace-secrets` (`0600`). The world-readable
