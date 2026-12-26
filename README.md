@@ -173,7 +173,8 @@ gives up after 2 minutes and the uploaded key file is removed.
 ## Daily use
 
 ```bash
-sprite-codespace create owner/repo        # new codespace (about 30s native, 2-4 min with a devcontainer)
+sprite-codespace create owner/repo        # new codespace, native (about 20s)
+sprite-codespace create owner/repo --devcontainer   # build its devcontainer.json (1-4 min)
 sprite-codespace new scratch              # empty workspace, no repo
 sprite-codespace list                     # name, running/suspended/cold, URL
 sprite-codespace open repo                # the URL, in your browser
@@ -197,16 +198,21 @@ it doesn't start over.
 
 - **native**: the sprite is the machine and code-server runs on it directly.
   The sprite image already has most language toolchains installed, so there is
-  nothing to build. This is used when the repo has no `devcontainer.json`.
+  nothing to build. This is the default.
 - **devcontainer**: dockerd runs under the sprite's systemd, the official
   devcontainer CLI builds `.devcontainer/devcontainer.json` (features,
   `postCreateCommand` and so on), and code-server runs inside the container.
-  This is used when the repo has a `devcontainer.json`. Extensions and settings
+  Use it with `--devcontainer` for a repo whose `devcontainer.json` does real
+  work (pinned versions, features, compose services). Extensions and settings
   listed under `customizations.vscode` are installed too. Extensions come from
   Open VSX, so Microsoft-only extensions such as Pylance are skipped, with a
   note saying so.
 
-Force either mode with `--native` or `--devcontainer`.
+`--mode auto` (or `DEFAULT_MODE=auto` in your config) picks devcontainer
+when the repo has a `devcontainer.json` and native otherwise, as Codespaces
+does. Native is the default because devcontainer mode is slower to create
+(about a minute or more, against about 20 seconds) and runs docker on the
+sprite.
 
 ### Ports
 

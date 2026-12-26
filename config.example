@@ -10,8 +10,10 @@
 # Prefix that marks a sprite as a codespace. `list` shows only these.
 #SPRITE_PREFIX=cs-
 
-# auto (default): devcontainer when the repo has a devcontainer.json, else native.
-#DEFAULT_MODE=auto
+# native (default): code-server on the sprite itself. devcontainer: build the
+# repo's devcontainer.json and run the editor inside it. auto: devcontainer
+# when the repo has a devcontainer.json, else native, as Codespaces chooses.
+#DEFAULT_MODE=native
 
 # Git identity inside codespaces. Defaults to your local `git config user.*`.
 #GIT_NAME="Anim Mouse"

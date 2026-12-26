@@ -7,7 +7,7 @@
 # flyctl's `fly sprite`, so you need `fly auth login` done once, or a Sprites
 # token in SPRITE_TOKEN.
 #
-#   sprite-codespace create <repo> [--name N] [--mode auto|native|devcontainer]
+#   sprite-codespace create <repo> [--name N] [--mode native|devcontainer|auto]
 #   sprite-codespace new <name> [--mode ...]     an empty workspace, no repo
 #   sprite-codespace list                        codespaces and their URLs
 #   sprite-codespace open <name>                 open the editor in a browser
@@ -379,7 +379,9 @@ sprite_settings_line() {
 }
 
 cmd_create() {
-  local target="" name="" mode="${DEFAULT_MODE:-auto}" url
+  # Native by default (the user's choice, 2026-12-26): devcontainer mode is
+  # slower and heavier, and kept for repos whose devcontainer.json matters.
+  local target="" name="" mode="${DEFAULT_MODE:-native}" url
   while [ $# -gt 0 ]; do
     case "$1" in
       --name) name="$2"; shift 2 ;;

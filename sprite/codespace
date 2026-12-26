@@ -26,9 +26,10 @@
 #                 code-server runs inside that container — same as the
 #                 NixOS-Codespaces-VirtualBox launcher.
 #
-# `auto` (the default) picks devcontainer when the repo has a devcontainer.json
-# and native otherwise. Real Codespaces makes the same choice, with its
-# universal image standing in for the sprite's own.
+# `auto` picks devcontainer when the repo has a devcontainer.json and native
+# otherwise, the choice real Codespaces makes, with its universal image
+# standing in for the sprite's own. sprite-codespace defaults to native, so
+# auto applies only when asked for (--mode auto, or DEFAULT_MODE=auto).
 
 set -euo pipefail
 

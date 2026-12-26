@@ -36,7 +36,7 @@ get access, what is open, and what has not been proven yet.
 | Branch | `main`. The Sprites 2 / flyctl move is `74959e7` (2026-12-26) |
 | Platform | **Sprites 2 only.** New sprites are `sprites_2` by default. The user destroyed both Sprites 1 codespaces (`cs-ipm-simplified-1`, `cs-tend-1`) on 2026-12-26, so nothing on Sprites 1 is left to support |
 | Sprites | None. The throwaway `cs-probe-v2` was destroyed after testing, with the user's OK; the org has no sprites |
-| Decided 2026-12-26 | Drop the standalone `sprite` CLI at once; `IDLE_TIMEOUT=never` for always on (`0` refused); `SWAP_SIZE` replaced by `MAX_CPUS`/`MAX_RAM_GB`; keep the URL's `private_access: admins` |
+| Decided 2026-12-26 | Drop the standalone `sprite` CLI at once; `IDLE_TIMEOUT=never` for always on (`0` refused); `SWAP_SIZE` replaced by `MAX_CPUS`/`MAX_RAM_GB`; keep the URL's `private_access: admins`; **native is the default mode** (was `auto`), devcontainer kept as opt-in, to revisit later whether to remove it |
 | Versions seen | code-server 4.151.0, `@devcontainers/cli` 0.93.0, docker 29.1.3, sprite-env 0.1.0 (sprite version 2.0.23), Node 26 on the sprite, kernel 6.1.189-s2, flyctl 0.5.42 |
 
 ---

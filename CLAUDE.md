@@ -13,9 +13,9 @@ there.
 
 `sprite-codespace create owner/repo` gives you a browser VS Code on that repo,
 at the sprite's own URL, with git push, `gh`, dotfiles and secrets working.
-Repos with a `devcontainer.json` are built with the real devcontainer CLI,
-which keeps `devcontainer.json` files portable to real Codespaces and to the
-NixOS VM.
+With `--devcontainer` (or `--mode auto`), a repo's `devcontainer.json` is
+built with the real devcontainer CLI, which keeps `devcontainer.json` files
+portable to real Codespaces and to the NixOS VM. Native is the default (§3).
 
 **Success criterion:** one command from a machine with `fly auth login` done
 (or `SPRITE_TOKEN` set) gives a working codespace, with no manual steps on the
@@ -62,9 +62,15 @@ filters on.
 Keep the local half thin. Logic that touches the sprite belongs in the agent,
 where it can be tested by `fly sprite exec` and runs at boot.
 
-### Two modes, chosen like Codespaces chooses
-- **auto** (default): devcontainer if the repo has
-  `.devcontainer/devcontainer.json` or `.devcontainer.json`, native otherwise.
+### Two modes, native by default
+- **native** is the default (the user's choice, 2026-12-26, replacing `auto`):
+  both real codespaces ran native, and devcontainer mode is about 30% of the
+  agent, slower and heavier. Devcontainer mode is kept, frozen, to revisit
+  later; removing it would need the user's explicit decision, since it
+  carries the §1 portability goal.
+- **auto** (`--mode auto`, `DEFAULT_MODE=auto`): devcontainer if the repo has
+  `.devcontainer/devcontainer.json` or `.devcontainer.json`, native otherwise,
+  as Codespaces chooses.
 - **native**: code-server runs directly on the sprite. The sprite image plays
   the role of the Codespaces universal image.
 - **devcontainer**: dockerd runs as systemd's `docker.service` and the
