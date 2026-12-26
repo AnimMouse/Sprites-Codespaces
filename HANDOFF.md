@@ -33,9 +33,9 @@ get access, what is open, and what has not been proven yet.
 
 | | |
 |---|---|
-| Branch | `main`. The Sprites 2 / flyctl move (2026-12-26) is in the working tree, uncommitted unless a later commit says otherwise |
+| Branch | `main`. The Sprites 2 / flyctl move is `74959e7` (2026-12-26) |
 | Platform | **Sprites 2 only.** New sprites are `sprites_2` by default. The user destroyed both Sprites 1 codespaces (`cs-ipm-simplified-1`, `cs-tend-1`) on 2026-12-26, so nothing on Sprites 1 is left to support |
-| Throwaway sprite | `cs-probe-v2` (Hello-World, last in devcontainer mode, `IDLE_TIMEOUT` 5m, `MAX_RAM_GB` 10). Destroy it once the user agrees |
+| Sprites | None. The throwaway `cs-probe-v2` was destroyed after testing, with the user's OK; the org has no sprites |
 | Decided 2026-12-26 | Drop the standalone `sprite` CLI at once; `IDLE_TIMEOUT=never` for always on (`0` refused); `SWAP_SIZE` replaced by `MAX_CPUS`/`MAX_RAM_GB`; keep the URL's `private_access: admins` |
 | Versions seen | code-server 4.151.0, `@devcontainers/cli` 0.93.0, docker 29.1.3, sprite-env 0.1.0 (sprite version 2.0.23), Node 26 on the sprite, kernel 6.1.189-s2, flyctl 0.5.42 |
 
@@ -156,13 +156,11 @@ Built from documentation or reasoning only. Treat these as unproven:
 
 ## Suggested next steps
 
-1. Commit the Sprites 2 move, once the user has looked at it, then destroy
-   `cs-probe-v2` (with their OK).
-2. Open a Sprites 2 codespace in the browser: check the idle countdown starts
+1. Open a Sprites 2 codespace in the browser: check the idle countdown starts
    when the tab closes, and the container watchdog.
-3. Create a codespace for one real private repo with a `devcontainer.json`
+2. Create a codespace for one real private repo with a `devcontainer.json`
    and the user's real repo-scoped PAT, with `SSH_KEY` and `ssh-auth`. That
    covers most of the untested list at once.
-4. Run the local CLI from Git Bash on the Windows PC and fix whatever breaks.
-5. Consider a `gc` like the sibling repo's, for codespaces unused for 30 days.
+3. Run the local CLI from Git Bash on the Windows PC and fix whatever breaks.
+4. Consider a `gc` like the sibling repo's, for codespaces unused for 30 days.
    `last_running_at` from `fly sprite list --json` would be the clock.
